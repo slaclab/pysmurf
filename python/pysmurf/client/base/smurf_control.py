@@ -22,6 +22,7 @@ import time
 
 import numpy as np
 
+import cryodaq
 from pysmurf.client import config as smurf_config
 from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
 from pysmurf.client.command.smurf_atca_monitor import SmurfAtcaMonitorMixin
@@ -335,11 +336,13 @@ class SmurfControl(SmurfCommandMixin,
         Runs the server's configuration procedure -- the register layers
         loaded and the converter links checked -- then brings the rest of
         the system to its operating state: this client's per-band values
-        written over the layers' defaults, the triggers routed, the flux
-        ramp set up, the data stream turned on, the data processor's payload
-        size and channel mask set, the TES biases zeroed, the cryostat
-        card's amplifier defaults where a card is present, and the timing
-        reference selected.
+        written over the layers' defaults, the triggers routed, the tones
+        off, the flux ramp set up, the data stream turned on, the data
+        processor's payload size and channel mask set, the TES biases
+        zeroed, the cryostat card's amplifier defaults where a card is
+        present, and the timing reference selected. The readout's part is
+        :func:`cryodaq.setup`; the TES biases and the cryostat card are this
+        application's steps in it.
 
         If system configuration fails, returns `False`, otherwise
         returns `True`. A failure is reported by the server with the name of
@@ -348,7 +351,7 @@ class SmurfControl(SmurfCommandMixin,
         Args
         ----
         write_log : bool, optional, default True
-            Whether to write to the log file.
+            Kept for callers that pass it; every write is logged.
         payload_size : int, optional, default 2048
             The starting size of the payload.
         force_configure : bool, optional, default False
@@ -360,7 +363,7 @@ class SmurfControl(SmurfCommandMixin,
             (``--configure``) holds no record and is set up without this;
             its layers are then left as loaded.
         \**kwargs
-            Passed to every per-band setter.
+            Kept for callers that pass them; nothing reads them.
 
         Returns
         -------
@@ -372,34 +375,9 @@ class SmurfControl(SmurfCommandMixin,
 
         See Also
         --------
-        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_defaults_pv` :
-              Runs the server's procedure alone.
+        :func:`cryodaq.setup` : What this runs.
+        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_defaults_pv` : Runs the server's procedure alone.
         """
-
-        # Already set up? The record this method writes at the end is what
-        # says so; it does not survive a server restart, and it is not the
-        # server's SystemConfigured flag, which the server's own procedure
-        # also sets when started with --configure -- a server that only did
-        # that still needs the client's half, so it is set up here without
-        # force_configure. An image without the record's node never says
-        # already set up.
-        # The flag is checked first: a forced setup() replaces whatever record
-        # the server holds without reading it, so a record that cannot be
-        # decoded does not stand in the way of the setup() that would clear it.
-        if force_configure:
-            self.log(f'System already set up, but will configure again since force_configure={force_configure}.', self.LOG_USER)
-        elif self._session.resolved_config() is not None:
-            self.log('\033[91mSystem already set up once while this Rogue server has been up.\033[00m', self.LOG_ERROR) # color red
-            self.log('\033[91mIf you really want to configure again, run setup with force_configure=True.\033[00m', self.LOG_ERROR) # color red
-            return False
-
-        self.log('Setting up...', (self.LOG_USER))
-
-        # From here the hardware is being changed, so whatever the server
-        # recorded before no longer describes it; the new record is written at
-        # the end, on success, and a setup that fails part-way leaves none.
-        self._session.clear_config()
-
         # If active, disable hardware logging while doing setup. Whatever
         # happens in between -- a register write that times out, the record
         # at the end failing to write -- the thread is resumed on the way out,
@@ -409,183 +387,29 @@ class SmurfControl(SmurfCommandMixin,
                      (self.LOG_USER))
             self.pause_hardware_logging()
         try:
-            return self._setup_hardware(write_log, payload_size, force_configure, **kwargs)
+            # The per-band values are the live tables, not the file's: a caller
+            # may have changed one since (a delay it measured). The record is
+            # the file's resolution either way.
+            return cryodaq.setup(
+                self._session, self.config, bands=self._per_band_values(),
+                force=force_configure, payload_size=payload_size,
+                application_steps=(('detector biases off', self.set_tes_bias_off),
+                                   ('cryostat card defaults', self._cryocard_defaults)),
+                extra={'pysmurf_version': self.get_pysmurf_version(),
+                       'config_file': self._cfg_file})
         finally:
             if self._hardware_logging_thread is not None:
                 self.log('Resuming hardware logging.', self.LOG_USER)
                 self.resume_hardware_logging()
 
-    def _configure_server(self, write_log, force_configure, max_timeout_sec=300.0):
-        """The server's half of ``setup()``: its configuration procedure, unless it has already run. True when the server is configured.
+    def _per_band_values(self):
+        """The per-band tables as band -> {key: value}, as they stand now."""
+        return {band: {key: table[band] for key, table in self._per_band_tables.items()
+                       if band in table}
+                for band in self._bands}
 
-        ``max_timeout_sec`` bounds each wait on the server: for a procedure
-        already under way when this is called, and for the one started here.
-        """
-        # A server that is configuring right now -- started with --configure
-        # moments ago, or driven by another client -- is waited for before its
-        # verdict is read: SystemConfigured says how the procedure ended, and
-        # means nothing while ConfiguringInProgress says it has not.
-        try:
-            self.wait_configuring_in_progress(max_timeout_sec)
-        except TimeoutError:
-            self.log(f'The server was still configuring after {max_timeout_sec} seconds.',
-                     self.LOG_ERROR)
-            return False
-
-        # The register layers are the server's, not this client's: a server
-        # that has run its procedure -- started with --configure, or set up
-        # before -- reports SystemConfigured and is not made to load them
-        # again unless asked.
-        if self.get_system_configured() and not force_configure:
-            self.log('Server already configured by its own procedure; the register'
-                     ' layers are left as loaded. Pass force_configure=True to load them again.',
-                     self.LOG_USER)
-            return True
-
-        # The register layers loaded, the converter links checked. The
-        # procedure's message names the step that failed.
-        if not self.set_defaults_pv(max_timeout_sec=max_timeout_sec, write_log=write_log):
-            message = self._session.get('ops.setup.message')
-            self.log(
-                f'ERROR : System configuration/setDefaults failed ({message})!  Do'
-                ' not proceed!  Reboot or ask someone for help.  You'
-                ' are strongly encouraged to report this as an issue'
-                ' on the pysmurf github repo at'
-                ' https://github.com/slaclab/pysmurf/issues (please'
-                ' provide a state dump using the pysmurf'
-                ' set_read_all/save_state functions).',
-                self.LOG_ERROR)
-            self.log('Setup failed!', self.LOG_ERROR)
-            return False
-        return True
-
-    def _setup_hardware(self, write_log, payload_size, force_configure, **kwargs):
-        """The body of ``setup()``: the server's procedure, then the operating state, then the record. True on success."""
-        if not self._configure_server(write_log, force_configure):
-            return False
-
-        # The per-band values this site sets differently from the server's
-        # defaults, written over what the layers left. The I/Q swaps are the
-        # carrier's, set by the firmware (its defaults, or the register's reset
-        # value); a band that leaves them unnamed keeps what the registers hold,
-        # which on a server that was configured before is whatever was last
-        # written -- force_configure=True reloads the layers.
-        for band in self._bands:
-            if self.iq_swap_in[band] is not None:
-                self.set_iq_swap_in(band, self.iq_swap_in[band],
-                                    write_log=write_log, **kwargs)
-            if self.iq_swap_out[band] is not None:
-                self.set_iq_swap_out(band, self.iq_swap_out[band],
-                                     write_log=write_log, **kwargs)
-
-            # The band delay as a total; the firmware derives its three
-            # delay registers from it, lmsDelay -- the LMS feedback
-            # latency, actuator (DSP -> DAC -> RF) plus sensor (RF ->
-            # ADC -> demod) -- equal to refPhaseDelay. A site that needs
-            # lmsDelay apart sets it explicitly after setup().
-            self.set_band_delay_us(band, self.band_delay_us[band],
-                                   write_log=write_log, **kwargs)
-
-            self.set_lms_gain(
-                band, self.lms_gain[band],
-                write_log=write_log, **kwargs)
-
-            self.set_trigger_reset_delay(
-                band, self.trigger_reset_delay[band],
-                write_log=write_log, **kwargs)
-
-            self.set_feedback_enable(
-                band, self.feedback_enable[band],
-                write_log=write_log, **kwargs)
-            self.set_feedback_gain(
-                band, self.feedback_gain[band],
-                write_log=write_log, **kwargs)
-            self.set_feedback_limit_khz(
-                band, self.feedback_limit_khz[band],
-                write_log=write_log, **kwargs)
-            self.set_feedback_polarity(
-                band, self.feedback_polarity[band],
-                write_log=write_log, **kwargs)
-
-            # Tuning defaults
-            self.set_gradient_descent_gain(
-                band, self.gradient_descent_gain[band],
-                write_log=write_log, **kwargs)
-            self.set_gradient_descent_averages(
-                band, self.gradient_descent_averages[band],
-                write_log=write_log, **kwargs)
-            self.set_gradient_descent_converge_hz(
-                band, self.gradient_descent_converge_hz[band],
-                write_log=write_log, **kwargs)
-            self.set_gradient_descent_step_hz(
-                band, self.gradient_descent_step_hz[band],
-                write_log=write_log, **kwargs)
-            self.set_gradient_descent_momentum(
-                band, self.gradient_descent_momentum[band],
-                write_log=write_log, **kwargs)
-            self.set_gradient_descent_beta(
-                band, self.gradient_descent_beta[band],
-                write_log=write_log, **kwargs)
-            self.set_eta_scan_averages(
-                band, self.eta_scan_averages[band],
-                write_log=write_log, **kwargs)
-            self.set_eta_scan_del_f(
-                band, self.eta_scan_del_f[band],
-                write_log=write_log, **kwargs)
-
-        # Each block below writes hardware some platforms do not have -- an RF
-        # front end's attenuators, the AMC's trigger arming, the RTM's CPLD --
-        # and asks the platform map whether this one does, by the name it would
-        # write. These blocks go to the platform layer with the rest of the
-        # carrier bring-up.
-        if self.platform_has('bay[*].attenuator[*].uc'):
-            # Set UC and DC attenuators
-            for band in self._bands:
-                self.set_att_uc(
-                    band, self.att_uc[band],
-                    write_log=write_log)
-                self.set_att_dc(
-                    band, self.att_dc[band],
-                    write_log=write_log)
-
-        if self.platform_has('bay[*].daq.trigger_hw_arm'):
-            # Things that have to be done for both AMC bays, regardless of whether or not an AMC
-            # is plugged in there.
-            for bay in [0, 1]:
-                self.set_trigger_hw_arm(bay, 0, write_log=write_log)
-
-        self.set_trigger_width(0, 10, write_log=write_log)  # mystery bit that makes triggering work
-        self.set_trigger_enable(0, 1, write_log=write_log)
-        ## only sets enable, but is initialized to True already by
-        ## default, and crashing for unknown reasons in rogue 4.
-
-        # setting to All ignores other flags not relevant to this application
-        self.set_evr_trigger_dest_type(0, "All", write_log=write_log)
-        self.set_evr_trigger_channel_reg_dest_sel(0,
-                                                  0x0,
-                                                  write_log=write_log)
-
-        self.set_enable_ramp_trigger(1, write_log=write_log)
-
-        if self.platform_has('rtm.cpld_reset'):
-            self.set_cpld_reset(0, write_log=write_log)
-            self.cpld_toggle(write_log=write_log)
-
-        self.all_off()
-
-        # Make sure flux ramp starts off
-        self.flux_ramp_off(write_log=write_log)
-        self.flux_ramp_setup(self.reset_rate_khz,
-                             self._fraction_full_scale,
-                             write_log=write_log)
-
-        # Turn on stream enable for all bands
-        self.set_stream_enable(1, write_log=write_log)
-
-        # Set payload size and mask to a single channel
-        self.set_payload_size(payload_size)
-        self.set_channel_mask([0])
-
+    def _cryocard_defaults(self):
+        """Read the cryostat card's temperature and bias its amplifier gates, where there is one."""
         try:
             if self.platform_has('rtm.cryocard.write'):
                 ## Removed this because better error handling for cc
@@ -603,42 +427,6 @@ class SmurfControl(SmurfCommandMixin,
             self.log("Attempts to communicate with a cryocard "
                      "failed!  Will assume no cryostat card is"
                      " connected and skip cryocard setup steps.")
-
-        # Setup how this slot handles timing. To take science data, each
-        # SMuRF slot should receive timing from the backplane or RTM fiber
-        # cable. Otherwise, the front panel external reference may also
-        # receive timing. If from fiber, assume that we're on slot 2, and
-        # distribute across the backplane. If from backplane, assume we're
-        # not on slot 2, and receive timing from backplane. If external,
-        # receive external reference from the front of the panel.
-        if self.timing_reference is not None:
-            timing_reference = self.timing_reference
-
-            timing_options = ['ext_ref', 'backplane', 'fiber']
-            assert (timing_reference in timing_options), (
-                'timing_reference in cfg file ' +
-                f'(={timing_reference}) not in ' +
-                f'timing_options={timing_options}')
-
-            self.log(
-                'Configuring the system to take timing ' +
-                f'from {timing_reference}')
-
-            # Configure timing
-            self.set_timing_mode(timing_reference)
-
-        self.log('Done with setup.', self.LOG_USER)
-
-        # Record the configuration this client was given: on the server, so a
-        # client that connects later -- with no file -- starts from the same
-        # resolution, and on disk, so it stays on record. It is the file's
-        # resolution, not the per-band dictionaries a caller may have edited:
-        # a value changed on the instance is not configuration.
-        record = self._session.record_config(
-            self.config, extra={'pysmurf_version': self.get_pysmurf_version(),
-                                'config_file': self._cfg_file})
-        self.log(f'Recorded the resolved configuration; {record}', self.LOG_INFO)
-        return True
 
     def make_dir(self, directory):
         """Create directory on file system at the specified path.
