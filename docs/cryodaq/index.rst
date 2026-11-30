@@ -40,6 +40,41 @@ Session
     :members: connect, Session, Paths, ValidationReport, endpoint_of
     :undoc-members:
 
+Setting a system up
+-------------------
+
+The server owns the configuration procedure -- its register layers loaded,
+its converter links checked -- and ``setup`` runs it and waits for it, then
+does the client's half from a resolved configuration: the per-band values this
+site sets, the triggers, every tone off, the flux ramp, the data stream, the
+timing reference, and the record of what was applied. An application passes in
+what it brings to its default state as steps, run before the record.
+
+.. automodule:: cryodaq._setup
+    :members: setup, configure_server, run_server_procedure, BAND_REGISTERS,
+              OPTIONAL_BAND_KEYS, feedback_limit_register
+    :undoc-members:
+
+tracking
+--------
+
+The flux-ramp modality, client side: the sawtooth every SQUID is modulated
+with, set from a reset rate and an amplitude.
+
+.. automodule:: cryodaq.tracking
+    :members: set_flux_ramp, TIMING_RAMP_RATES_KHZ
+    :undoc-members:
+
+timing
+------
+
+Where a carrier takes its timing from -- an external reference, the crate
+backplane, the timing fibre -- read from the registers or selected.
+
+.. automodule:: cryodaq.timing
+    :members: MODES, mode, select, clock_bays
+    :undoc-members:
+
 config
 ------
 

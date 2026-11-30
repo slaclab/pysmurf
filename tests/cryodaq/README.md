@@ -283,6 +283,26 @@ caller that passes none has always blocked that way; and
 the handler that carries the session's `logging` records into `SmurfLogger` maps every level the right
 way round, the two numberings running in opposite directions.
 
+### check_client_setup.py
+
+This script checks the client's half of setting a system up, `cryodaq.setup` and the two modules it
+composes (`cryodaq.tracking.set_flux_ramp`, `cryodaq.timing.select`/`mode`), over a stand-in session: a
+dictionary of values with a real platform map that records every read and write by name. The checks:
+setup is gated on the record it writes, not the server's own configured flag (a server started with
+`--configure` has raised that before any client's half was applied), and refuses a second run unless
+forced, without reading the record it replaces; the server is waited for before its verdict is read,
+not made to load its layers again when it reports itself configured unless forced, and a procedure it
+fails -- or a timeout waiting on it -- ends the setup with no record; a per-band value is written only
+where the configuration names one (the I/Q swaps are the firmware's), the feedback limit in the
+register's units (225 kHz is `0x1800` on 512 subbands of 2.4 MHz), and a value a caller supplies in
+place of the configuration's is what is written while the record stays the configuration's; hardware
+the platform map does not declare is not written (the RFSoC has no attenuators); the flux ramp takes
+the values the module's formulas give, `RampMaxCnt` 76799 for 4 kHz among them, selects a timing rate
+only when the timing system triggers the ramp, and refuses an unreachable amplitude with the ramp off;
+a timing mode selected is the mode read back on both the AMC carrier (clock chips written) and the
+RFSoC (none), slot 2 cannot take backplane timing, and an unknown mode is refused; the application's
+steps run after every readout write and before the record, and one that raises leaves no record.
+
 ### check_config_resolves.py
 
 This script checks `cryodaq.config` and the session's record/reattach path, with synthetic fixtures

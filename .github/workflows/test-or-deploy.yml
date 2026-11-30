@@ -368,6 +368,15 @@ jobs:
       - name: Check the client glue over the session
         run: python3 tests/cryodaq/check_client_glue.py
 
+      # Setting a system up is the server's procedure, then the client's half:
+      # gated on the record it writes rather than the server's flag, the
+      # server waited for before its verdict is read, hardware the platform map
+      # does not declare left alone, the flux ramp at the values the formulas
+      # give, a timing mode selected read back as that mode. Over a stand-in
+      # session, so this needs neither rogue nor the client's plotting stack.
+      - name: Check the client's setup over the session
+        run: python3 tests/cryodaq/check_client_setup.py
+
       # A configuration split over layers resolves to what the equivalent single
       # file does, every key names the layer that set it, and the record of what
       # was applied is written whole or not at all.

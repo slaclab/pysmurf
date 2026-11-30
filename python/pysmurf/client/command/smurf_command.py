@@ -725,7 +725,7 @@ class SmurfCommandMixin(SmurfBase):
         Starts the rogue `setDefaults` process -- the register layers
         loaded and the converter links checked -- and waits for it to
         end. It takes no parameter: the layers are the server's, named
-        when it was started.
+        when it was started. Forwards to :func:`cryodaq.run_server_procedure`.
 
         Args
         ----
@@ -736,8 +736,7 @@ class SmurfCommandMixin(SmurfBase):
             this wait; `get_system_configured` then says whether it
             finished.
         \**kwargs
-            Arbitrary keyword arguments.  Passed directly to
-            all `_caget` calls.
+            Kept for callers that pass them; nothing reads them.
 
         Returns
         -------
@@ -753,32 +752,7 @@ class SmurfCommandMixin(SmurfBase):
                 configuration process.
 
         """
-        # Will report how long the configuration process takes
-        # once complete.
-        start_time = time.time()
-
-        # Start the 'setDefaults' process; the call returns immediately
-        # and the wait that follows watches the server's flag.
-        self._set_by_name('ops.setup.start', 1, **kwargs)
-        try:
-            self.wait_configuring_in_progress(max_timeout_sec)
-        except TimeoutError:
-            self.log(
-                'The system configuration did not finish after'
-                f' {max_timeout_sec} seconds.', self.LOG_ERROR)
-            return False
-
-        # The final status of the configuration sequence is available
-        # in the "SystemConfigured" flag.
-        success = self.get_system_configured(**kwargs)
-
-        self.log(
-            'System configuration finished after'
-            f' {int(time.time() - start_time)} seconds.'
-            f' The final state was {success}.',
-            self.LOG_USER)
-
-        return success
+        return cryodaq.run_server_procedure(self._session, timeout=max_timeout_sec)
 
     def set_read_all(self, **kwargs):
         r"""Reads all registers from hardware into the rogue server cache.

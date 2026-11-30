@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Check the client's half of setting a system up, over a stand-in session.
+
+What `cryodaq.setup` promises and what this holds it to: it is gated on the
+record it writes, not on the server's own configured flag; the server's
+procedure is waited for before its verdict is read, and is not run again on a
+configured server unless forced; a failed procedure, or an application step
+that raises, ends the setup with no record; a per-band value is written only
+where the configuration names one; hardware the platform map does not declare
+is not written; the flux ramp's registers take the values the formulas give for
+the spine's witness; and a timing mode selected is the mode read back. None of
+it needs rogue: the session is stood in by a dictionary that records what was
+written and answers what was read.
+"""
+import argparse
+import logging
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'python'))
+
+import cryodaq  # noqa: E402
+from cryodaq import config, platform, timing, tracking  # noqa: E402
+from cryodaq._setup import feedback_limit_register  # noqa: E402
+
+BAND = 4
+# The band-4 values of a typical site file, every per-band key setup() writes.
+BAND_BLOCK = {'feedback_enable': 1, 'feedback_polarity': 1, 'feedback_gain': 256,
+              'feedback_limit_khz': 225.0, 'att_uc': 12, 'att_dc': 0, 'amplitude_scale': 11,
+              'trigger_reset_delay': 60, 'lms_gain': 7, 'band_delay_us': 2.4,
+              'lms_freq_hz': 20000.0, 'delta_freq': 0.01, 'feedback_start_frac': 0.02,
+              'feedback_end_frac': 0.94, 'gradient_descent_gain': 0.05,
+              'gradient_descent_averages': 2, 'gradient_descent_converge_hz': 0.02,
+              'gradient_descent_momentum': 1, 'gradient_descent_step_hz': 0.005,
+              'gradient_descent_beta': 0.4, 'eta_scan_averages': 2, 'eta_scan_del_f': 40000}
+# The AMC carrier's geometry, as the registers report it: 512 subbands of 2.4 MHz
+# over the 614.4 MHz digitizer, 512 channels. (128 is the number of channels the
+# processor keeps, not the subband count; the two have been confused before.)
+GEOMETRY = {f'band[{BAND}].digitizer_rate_mhz': 614.4, f'band[{BAND}].n_subbands': 512,
+            f'band[{BAND}].n_channels': 512}
+
+
+def resolved(**changes):
+    """A resolved configuration with the sections setup() reads, one band."""
+    values = {
+        'attenuator': {'att1': 0, 'att2': 1, 'att3': 2, 'att4': 3},
+        'flux_ramp': {'num_flux_ramp_counter_bits': 32},
+        'timing': {'timing_reference': None},
+        'tune': {'fraction_full_scale': 0.495, 'reset_rate_khz': 4.0},
+        'bands': {BAND: dict(BAND_BLOCK)},
+    }
+    for key, value in changes.items():
+        section, _, leaf = key.partition('.')
+        values[section][leaf] = value
+    return config.Resolved(values, {}, 'stood-in-hash', ('stood-in.yaml',))
+
+
+class Node:
+    def __init__(self, sess, name):
+        self._sess, self._name = sess, name
+
+    def value(self):
+        return self._sess.values.get(self._name)
+
+    def getDisp(self):
+        return str(self._sess.values.get(self._name))
+
+
+class Session:
+    """What setup asks of a session, over a dictionary of values.
+
+    Every read and write is recorded by name; a value written is the value
+    read back. ``configuring`` is answered from a script so a server can be
+    seen configuring for a while and then not.
+    """
+
+    def __init__(self, platform_name='umux-amc', record=None, configured=False,
+                 configuring=(), values=None):
+        self.pmap = platform.by_name(platform_name)
+        self.log = logging.getLogger('check_client_setup')
+        self.values = {**GEOMETRY, **(values or {})}
+        self.values.setdefault('application.configured', configured)
+        self.values.setdefault('ops.setup.message', 'Done')
+        self._configuring = list(configuring)
+        self._record = record
+        self.reads, self.writes, self.calls, self.records = [], [], [], []
+        self.cleared = 0
+
+    # -- the tree by name --
+    def get(self, name, *, index=-1):
+        self.pmap.entry(name)
+        self.reads.append(name)
+        if name == 'application.configuring':
+            return self._configuring.pop(0) if self._configuring else False
+        # Every band shares the geometry.
+        leaf = name.rsplit('.', 1)[-1]
+        if name.startswith('band[') and f'band[{BAND}].{leaf}' in GEOMETRY and name not in self.values:
+            return GEOMETRY[f'band[{BAND}].{leaf}']
+        return self.values.get(name, 0)
+
+    def set(self, name, value, *, index=-1):
+        _, kind = self.pmap.entry(name)
+        assert kind == platform.VALUE, f'{name} is a {kind}; a write to it must go through call()'
+        self.writes.append((name, value))
+        self.values[name] = value
+
+    def call(self, name, *args, **kwargs):
+        _, kind = self.pmap.entry(name)
+        assert kind != platform.VALUE, f'{name} is a value; call() is for commands and processes'
+        self.calls.append(name)
+        if name == 'ops.setup.start':
+            # The procedure's verdict is its message: a failure is 'Error: <step>: <why>'.
+            self.values['application.configured'] = not str(self.values['ops.setup.message']).startswith('Error')
+
+    def node(self, name):
+        self.pmap.entry(name)
+        return Node(self, name)
+
+    def indices(self, scope, **fixed):
+        return (0, 1) if scope == 'bay' else (BAND,)
+
+    def validate(self, names=None, *, sample=()):
+        unresolved = tuple((n, 'not in this platform map') for n in names
+                           if platform.parse(n)[0] not in self.pmap)
+        return cryodaq.ValidationReport(tuple(n for n in names if (n, 'not in this platform map')
+                                              not in unresolved), unresolved)
+
+    # -- the record --
+    def resolved_config(self):
+        if isinstance(self._record, Exception):
+            raise self._record
+        return self._record
+
+    def clear_config(self):
+        self.cleared += 1
+        self._record = None
+
+    def record_config(self, resolved, *, extra=None):
+        self.records.append((resolved, extra))
+        self._record = resolved
+        return pathlib.Path('/stood-in/record.json')
+
+    def written(self, name):
+        return [v for n, v in self.writes if n == name]
+
+
+def ok_setup(sess, **kwargs):
+    assert cryodaq.setup(sess, resolved(), **kwargs) is True, 'setup() did not succeed'
+    return sess
+
+
+def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
+    # A server started with --configure runs its own procedure and raises its
+    # configured flag before any client connects; the client's half has still
+    # not been applied. setup() asks for the record it writes, and proceeds
+    # when there is none -- whatever the flag says. A record means a setup
+    # already ran: refused unless forced.
+    sess = ok_setup(Session(configured=True))
+    assert len(sess.records) == 1, 'a server configured only by its own procedure must be set up'
+    assert 'ops.setup.start' not in sess.calls, 'and its layers are not loaded again when it reports itself configured'
+
+    again = Session(configured=True, record=resolved())
+    assert cryodaq.setup(again, resolved()) is False, 'a second setup on a set-up server must be refused'
+    assert again.writes == [] and again.cleared == 0, 'and nothing touched'
+
+    forced = ok_setup(Session(configured=True, record=resolved()), force=True)
+    assert forced.calls.count('ops.setup.start') == 1, 'forced, the server loads its layers again'
+
+    # Forced, the record is not read at all: one the server holds but that
+    # cannot be decoded is replaced, not a wall.
+    broken = Session(configured=True, record=ValueError('malformed record'))
+    assert cryodaq.setup(broken, resolved(), force=True) is True, 'a forced setup must not read the record it replaces'
+
+
+def check_the_server_is_waited_for_before_its_verdict_is_read():
+    # A server configuring right now -- started with --configure moments ago,
+    # or driven by another client -- is waited for; the verdict means nothing
+    # while the in-progress flag is up. Not configured, the procedure runs,
+    # after the same wait, bounded as given.
+    sess = Session(configured=True, configuring=(True, True, False))
+    assert cryodaq.configure_server(sess, poll=0.001) is True
+    assert sess.reads[:4] == ['application.configuring'] * 3 + ['application.configured'], sess.reads
+    assert sess.calls == [], 'a configured server is not made to load its layers again'
+
+    sess = Session(configured=False)
+    assert cryodaq.configure_server(sess, poll=0.001) is True
+    assert sess.calls == ['ops.setup.start'], 'an unconfigured server runs its procedure'
+    assert sess.reads == ['application.configuring', 'application.configured'] * 2, \
+        f'the wait and the flag, the start, then the wait and the verdict: {sess.reads}'
+
+    sess = Session(configured=False)
+    sess.values['ops.setup.message'] = 'Error: load layers: stood-in load failed'
+    assert cryodaq.configure_server(sess, poll=0.001) is False, 'and its failure is the verdict'
+    assert 'ops.setup.message' in sess.reads, 'the failure is read for the log'
+
+    # A server still configuring when the bound runs out is not driven, and
+    # its verdict is not read.
+    sess = Session(configured=True, configuring=[True] * 1000)
+    assert cryodaq.configure_server(sess, timeout=0.01, poll=0.001) is False
+    assert 'application.configured' not in sess.reads and sess.calls == []
+
+    # The failed procedure ends the setup with no record.
+    sess = Session(configured=False)
+    sess.values['ops.setup.message'] = 'Error: stood-in'
+    assert cryodaq.setup(sess, resolved()) is False
+    assert sess.records == [] and sess.cleared == 1, 'a failed setup left a record, or did not clear the old one'
+
+
+def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
+    # The I/Q swaps are the carrier's: the firmware sets them and band_default
+    # does not, so a band that leaves them unnamed keeps what the server
+    # loaded; every other per-band key is written.
+    sess = ok_setup(Session(values=GEOMETRY))
+    assert sess.written(f'band[{BAND}].dsp.iq_swap_in') == [] and sess.written(f'band[{BAND}].dsp.iq_swap_out') == []
+    assert sess.written(f'band[{BAND}].lms.gain') == [7] and sess.written(f'band[{BAND}].delay_us') == [2.4]
+    # 225 kHz on a 614.4 MHz digitizer with 512 subbands: 2.4 MHz of subband
+    # bandwidth, so 0.225 / (2.4 / 65536) = 6144 = 0x1800.
+    assert sess.written(f'band[{BAND}].feedback.limit') == [0x1800], sess.written(f'band[{BAND}].feedback.limit')
+    assert feedback_limit_register(5000.0, 614.4, 512) == 0x8000, 'a limit above half the subband bandwidth clamps there'
+
+    named = resolved()
+    named.values['bands'][BAND]['iq_swap_out'] = 1
+    sess = Session(values=GEOMETRY)
+    assert cryodaq.setup(sess, named) is True
+    assert sess.written(f'band[{BAND}].dsp.iq_swap_out') == [1] and sess.written(f'band[{BAND}].dsp.iq_swap_in') == []
+
+    # A value a caller supplies in place of the configuration's is what is
+    # written; the record is the configuration.
+    sess = Session(values=GEOMETRY)
+    cfg = resolved()
+    assert cryodaq.setup(sess, cfg, bands={BAND: {'band_delay_us': 8.8}}) is True
+    assert sess.written(f'band[{BAND}].delay_us') == [8.8]
+    assert sess.records[0][0] is cfg and sess.records[0][0].values['bands'][BAND]['band_delay_us'] == 2.4
+
+
+def check_hardware_the_platform_does_not_declare_is_not_written():
+    # The AMC carrier has attenuators and converter clock chips; the RFSoC
+    # built from the same firmware has neither. A step that writes such
+    # hardware asks the map first, by the name it would write.
+    amc = ok_setup(Session('umux-amc', values=GEOMETRY))
+    assert amc.written('bay[1].attenuator[1].uc') == [12] and amc.written('bay[1].attenuator[1].dc') == [0], \
+        'band 4 is bay 1, and att1 is wired to band 0 of its bay'
+    assert amc.written('bay[0].daq.trigger_hw_arm') == [0] and amc.written('bay[1].daq.trigger_hw_arm') == [0]
+    assert amc.calls.count('rtm.reset') == 1, 'the RTM reset is a command, run once'
+
+    rfsoc = ok_setup(Session('umux-rfsoc', values=GEOMETRY))
+    assert not any('attenuator' in n for n, _ in rfsoc.writes), 'the RFSoC has no attenuators to write'
+    assert rfsoc.written('stream.enable') == [1] and rfsoc.written('stream.channel_mask') == [[0]]
+
+
+def check_the_flux_ramp_takes_the_values_the_formulas_give():
+    # 4 kHz on a 614.4 MHz digitizer: the DSP clock is 307.2 MHz, so the ramp
+    # resets every 307.2e3 / 4 = 76800 cycles, RampMaxCnt 76799 -- the spine's
+    # witness value. The RTM clock is the DSP clock over the trigger's twelve
+    # cycles, 25.6 MHz; at 0.495 of full scale over a 32-bit counter the step
+    # is the full-scale rate in counter units per RTM clock, rounded, and the
+    # reset value centres the fraction achieved: both from the formulas the
+    # module documents, with the constants it names.
+    rtm_clock = 307.2e6 / (tracking.HIGH_CYCLE + tracking.LOW_CYCLE + 2)
+    step = round(0.495 * 4000.0 * 2 ** 32 / rtm_clock)
+    achieved = step * rtm_clock / 2 ** 32 / 4000.0
+    sess = Session(values=GEOMETRY)
+    tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND)
+    assert sess.written('flux_ramp.enable') == [0], 'the ramp is off while its parameters change'
+    assert sess.written('flux_ramp.ramp_max_cnt') == [76799]
+    assert sess.written('flux_ramp.fast_slow_step_size') == [step] and 332000 < step < 333000, step
+    assert sess.written('flux_ramp.fast_slow_rst_value') == [int(2 ** 32 * (1 - achieved) / 2)]
+    assert abs(achieved - 0.495) < 1e-5
+    assert sess.written('flux_ramp.enable_trigger') == [1]
+    assert sess.written('timing.evr_channel[0].rate_select') == [], 'internal triggering selects no timing rate'
+
+    # Triggered by the timing system, the rate is one of its selector's.
+    sess = Session(values={**GEOMETRY, 'flux_ramp.start_mode': 1})
+    tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND)
+    assert sess.written('timing.evr_channel[0].rate_select') == [tracking.TIMING_RAMP_RATES_KHZ.index(4)]
+
+    # An amplitude too far from the one asked for is refused with the ramp off.
+    sess = Session(values=GEOMETRY)
+    try:
+        tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND, df_range=0.0)
+    except ValueError:
+        assert sess.written('flux_ramp.ramp_max_cnt') == [], 'refused, nothing but the enable is written'
+    else:
+        raise AssertionError('an unreachable amplitude was not refused')
+
+    # setup() sets the ramp from the configuration, after turning the tones off.
+    sess = ok_setup(Session(values=GEOMETRY))
+    assert sess.written('flux_ramp.ramp_max_cnt') == [76799]
+    tones_off = sess.writes.index((f'band[{BAND}].tone.amplitude', sess.written(f'band[{BAND}].tone.amplitude')[0]))
+    assert tones_off < sess.writes.index(('flux_ramp.ramp_max_cnt', 76799))
+    assert len(sess.written(f'band[{BAND}].tone.amplitude')[0]) == 512, 'every channel of the band is off'
+
+
+def check_a_timing_mode_selected_is_the_mode_read_back():
+    # select() writes the crossbar, the clock chips, the triggers and the
+    # ramp's trigger source; mode() reads the same registers back and names
+    # the mode. On a platform without clock chips the mode is the crossbar's
+    # and the triggers' alone.
+    for platform_name in ('umux-amc', 'umux-rfsoc'):
+        sess = Session(platform_name, values={'carrier.slot_number': 3, 'timing.rx_link_up': 1})
+        assert timing.mode(sess) is None, 'a tree of zeros is in no known mode'
+        for wanted in ('ext_ref', 'backplane', 'fiber'):
+            timing.select(sess, wanted)
+            assert timing.mode(sess) == wanted, f'{platform_name}: selected {wanted}, read {timing.mode(sess)}'
+        clocks = [n for n, _ in sess.writes if 'clock_input' in n]
+        assert bool(clocks) == (platform_name == 'umux-amc'), f'{platform_name}: clock chips written: {clocks}'
+
+    # Already in the mode asked for: nothing written.
+    sess = Session(values={'carrier.slot_number': 3, 'timing.rx_link_up': 1})
+    timing.select(sess, 'ext_ref')
+    before = len(sess.writes)
+    timing.select(sess, 'ext_ref')
+    assert len(sess.writes) == before
+
+    # Backplane timing from slot 2 is fibre timing.
+    sess = Session(values={'carrier.slot_number': 2, 'timing.rx_link_up': 1})
+    timing.select(sess, 'backplane')
+    assert timing.mode(sess) == 'fiber'
+
+    try:
+        timing.select(sess, 'gps')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('an unknown mode was accepted')
+
+    # setup() selects the configuration's reference, and refuses one it does not know.
+    sess = ok_setup(Session(values={**GEOMETRY, 'carrier.slot_number': 3}), )
+    assert not any('crossbar' in n for n, _ in sess.writes), 'no reference named, none selected'
+    sess = Session(values={**GEOMETRY, 'carrier.slot_number': 3, 'timing.rx_link_up': 1})
+    assert cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'})) is True
+    assert timing.mode(sess) == 'backplane'
+    try:
+        cryodaq.setup(Session(values=GEOMETRY), resolved(**{'timing.timing_reference': 'gps'}))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('an unknown timing reference was accepted')
+
+
+def check_application_steps_run_before_the_record_and_a_failure_leaves_none():
+    # What the application brings to its default state is run in order after
+    # the readout's operating state and before the record; one that raises
+    # ends the setup with no record.
+    order = []
+    sess = Session(values=GEOMETRY)
+    sess.record_config = lambda resolved, extra=None: order.append('record') or pathlib.Path('/r')
+    steps = (('biases off', lambda: order.append(('biases', len(sess.writes)))),
+             ('cryostat card', lambda: order.append('card')))
+    assert cryodaq.setup(sess, resolved(), application_steps=steps, extra={'who': 'check'}) is True
+    assert order[0][0] == 'biases' and order[1:] == ['card', 'record'], order
+    assert order[0][1] == len(sess.writes), 'the steps run after every readout write'
+
+    class Boom(Exception):
+        pass
+
+    def boom():
+        raise Boom()
+    sess = Session(values=GEOMETRY)
+    try:
+        cryodaq.setup(sess, resolved(), application_steps=(('boom', boom),))
+    except Boom:
+        pass
+    else:
+        raise AssertionError('the step failure was swallowed')
+    assert sess.records == [] and sess.cleared == 1
+
+
+def check_the_record_carries_what_the_application_stored_beside_it():
+    sess = ok_setup(Session(values=GEOMETRY), extra={'pysmurf_version': '1.0', 'config_file': 'site.yaml'})
+    (recorded, extra), = sess.records
+    assert recorded.hash == 'stood-in-hash' and extra == {'pysmurf_version': '1.0', 'config_file': 'site.yaml'}
+    assert sess.cleared == 1, 'the old record is cleared before the hardware changes'
+    assert sess.writes.index(('stream.enable', 1)) < len(sess.writes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.parse_args()
+    logging.basicConfig(level=logging.CRITICAL)
+    checks = sorted((name[len('check_'):], fn) for name, fn in globals().items()
+                    if name.startswith('check_'))
+    failed = []
+    print(f"Checking the client's setup over a stand-in session ({len(checks)} checks)")
+    for label, fn in checks:
+        try:
+            fn()
+        except Exception as e:                                  # noqa: BLE001
+            failed.append(label)
+            print(f"  FAIL  {label}")
+            print(f"          {type(e).__name__}: {str(e)[:600]}")
+        else:
+            print(f"  ok    {label}")
+    print("")
+    if failed:
+        print(f"FAILED ({len(failed)}): {', '.join(failed)}")
+        return 1
+    print("All checks passed.")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

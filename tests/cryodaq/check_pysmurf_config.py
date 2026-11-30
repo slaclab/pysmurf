@@ -623,9 +623,12 @@ def check_a_refused_reattach_closes_the_session_it_opened():
 
 
 def check_setup_resumes_hardware_logging_whatever_happens():
-    # setup() pauses the hardware-logging thread for the duration. Anything
-    # raising in between -- including the record written at the end -- must
-    # still resume it, or a failed setup leaves the hardware unlogged for good.
+    # setup() pauses the hardware-logging thread for the duration of the
+    # readout's setup. Anything raising in between -- including the record
+    # written at the end -- must still resume it, or a failed setup leaves the
+    # hardware unlogged for good. The setup itself is cryodaq's, stood in here;
+    # its own checks are in check_client_setup.py.
+    from pysmurf.client.base import smurf_control
     from pysmurf.client.base.smurf_control import SmurfControl
 
     class Boom(Exception):
@@ -637,101 +640,32 @@ def check_setup_resumes_hardware_logging_whatever_happens():
     S._hardware_logging_thread = object()
     S.pause_hardware_logging = lambda: calls.append('pause')
     S.resume_hardware_logging = lambda: calls.append('resume')
-    S._session = type('_S', (), {'clear_config': lambda self: calls.append('clear'),
-                                 'resolved_config': lambda self: None})()
+    S._session = object()
+    S.config = object()
+    S._cfg_file = 'site.yaml'
+    S._per_band_values = lambda: {}
+    S.get_pysmurf_version = lambda: '0'
 
-    def body(write_log, payload_size, force_configure, **kw):
-        calls.append('body')
+    def body(sess, resolved, **kw):
+        calls.append(('body', kw['force'], kw['payload_size'], sorted(kw['extra'])))
         raise Boom()
-    S._setup_hardware = body
+    saved = smurf_control.cryodaq.setup
+    smurf_control.cryodaq.setup = body
     try:
-        S.setup()
-    except Boom:
-        pass
-    else:
-        raise AssertionError('the failure was swallowed')
-    assert calls == ['clear', 'pause', 'body', 'resume'], calls
-    # And a body that returns hands its verdict through, still resuming.
-    del calls[:]
-    S._setup_hardware = lambda write_log, payload_size, force_configure, **kw: False
-    assert S.setup() is False
-    assert calls == ['clear', 'pause', 'resume'], calls
-
-
-def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
-    # A server started with --configure runs its own procedure and raises
-    # SystemConfigured before any client connects; the client's half of the
-    # configuration has still not been applied. setup() therefore asks for the
-    # record setup() itself writes, and proceeds when there is none -- whatever
-    # the flag says. A record present means a setup() already ran: refused
-    # unless forced.
-    from pysmurf.client.base.smurf_control import SmurfControl
-
-    def control(record):
-        S = SmurfControl.__new__(SmurfControl)
-        S.log = lambda *a, **k: None
-        S._hardware_logging_thread = None
-        S.get_system_configured = lambda: True            # the server's own procedure ran
-        S._session = type('_S', (), {'clear_config': lambda self: None,
-                                     'resolved_config': lambda self, record=record: record})()
-        S._setup_hardware = lambda write_log, payload_size, force_configure, **kw: ("ran", force_configure)
-        return S
-
-    assert control(None).setup() == ('ran', False), 'a server configured only by its own procedure must be set up'
-    assert control(object()).setup() is False, 'a second setup() on a set-up server must be refused'
-    assert control(object()).setup(force_configure=True) == ('ran', True), 'unless forced -- and the body is told so'
-
-    # Forced, the record is not read at all: a record the server holds but
-    # that cannot be decoded is replaced by the forced setup(), not a wall
-    # before it.
-    def broken():
-        raise ValueError('malformed record')
-    S = control(None)
-    S._session.resolved_config = lambda: broken()
-    assert S.setup(force_configure=True) == ('ran', True), 'a forced setup() must not read the record it replaces'
-
-    # The server's half: its register layers are the server's, not the
-    # client's. A server that reports its procedure has run is not made to
-    # load them again unless forced; one that has not is. The verdict is read
-    # only once the server says it is not configuring: a server started with
-    # --configure raises SystemConfigured when its steps end and stays
-    # configuring through the update pass that follows, and a client arriving
-    # in between must wait for it rather than drive a busy server.
-    def server(configured):
-        S = SmurfControl.__new__(SmurfControl)
-        S.log = lambda *a, **k: None
-        calls = []
-        S.wait_configuring_in_progress = lambda timeout: calls.append(('wait', timeout))
-        S.get_system_configured = lambda: calls.append('verdict') or configured
-        S._session = type('_S', (), {'get': lambda self, path: 'stood-in'})()
-        S.set_defaults_pv = lambda max_timeout_sec, write_log: calls.append('defaults') or True
-        return S, calls
-
-    S, calls = server(True)
-    assert S._configure_server(write_log=False, force_configure=False) is True \
-        and calls == [('wait', 300.0), 'verdict'], \
-        f'a configured server must be waited for, then not made to load its layers again: {calls}'
-    S, calls = server(True)
-    assert S._configure_server(write_log=False, force_configure=True) is True \
-        and calls == [('wait', 300.0), 'verdict', 'defaults'], f'unless forced: {calls}'
-    S, calls = server(False)
-    assert S._configure_server(write_log=False, force_configure=False, max_timeout_sec=7.5) is True \
-        and calls == [('wait', 7.5), 'verdict', 'defaults'], \
-        f'an unconfigured server runs its procedure, after the same wait with the bound given: {calls}'
-    S, calls = server(False)
-    S.set_defaults_pv = lambda max_timeout_sec, write_log: False
-    assert S._configure_server(write_log=False, force_configure=False) is False, \
-        'and its failure is the verdict'
-
-    # A server still configuring when the bound runs out is not driven, and
-    # its verdict is not read.
-    def still_configuring(timeout):
-        calls.append(('wait', timeout))
-        raise TimeoutError('stood-in')
-    S, calls = server(True)
-    S.wait_configuring_in_progress = still_configuring
-    assert S._configure_server(write_log=False, force_configure=False) is False \
-        and calls == [('wait', 300.0)], f'a server that never stops configuring fails the setup: {calls}'
+        try:
+            S.setup(payload_size=1024, force_configure=True)
+        except Boom:
+            pass
+        else:
+            raise AssertionError('the failure was swallowed')
+        assert calls == ['pause', ('body', True, 1024, ['config_file', 'pysmurf_version']), 'resume'], calls
+        # And a body that returns hands its verdict through, still resuming.
+        del calls[:]
+        smurf_control.cryodaq.setup = lambda sess, resolved, **kw: False
+        assert S.setup() is False
+        assert calls == ['pause', 'resume'], calls
+    finally:
+        smurf_control.cryodaq.setup = saved
 
 
 def check_a_write_into_a_per_band_property_persists():
@@ -779,43 +713,6 @@ def check_setup_writes_the_live_delay_a_caller_set():
     assert holder._per_band_tables['band_delay_us'][4] == 8.8, 'the live edit was not kept'
     for gone in ('ref_phase_delay', 'ref_phase_delay_fine', 'lms_delay'):
         assert not hasattr(holder, gone), f"{gone} is still a configuration property"
-
-
-def check_setup_writes_an_iq_swap_only_when_the_configuration_names_one():
-    # The I/Q swaps are the carrier's: the firmware's defaults set them and
-    # band_default does not, so a band that leaves them unnamed keeps what the
-    # server loaded, and setup() writes one only where a site names it. The
-    # body is stopped at the first write after the swaps; one band suffices.
-    from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
-    from pysmurf.client.base.smurf_control import SmurfControl
-
-    class Stop(Exception):
-        pass
-
-    def drive(mapping):
-        S = SmurfControl.__new__(SmurfControl)
-        SmurfConfigPropertiesMixin.__init__(S)
-        S.copy_config_to_properties(load_mapping(mapping))
-        S._bands = list(S.config.values['bands'])
-        S.log = lambda *a, **k: None
-        S._configure_server = lambda write_log, force_configure: True
-        written = []
-        S.set_iq_swap_in = lambda band, val, **kw: written.append(('in', band, val))
-        S.set_iq_swap_out = lambda band, val, **kw: written.append(('out', band, val))
-
-        def stop(*a, **kw):
-            raise Stop()
-        S.set_band_delay_us = stop
-        try:
-            S._setup_hardware(write_log=False, payload_size=None, force_configure=False)
-        except Stop:
-            return written
-        raise AssertionError('the body did not reach the delay write')
-
-    assert drive(minimal()) == [], 'a band that names no swap had one written'
-    named = minimal()
-    named['bands'][4]['iq_swap_out'] = 1
-    assert drive(named) == [('out', 4, 1)], 'the named swap was not written, or the unnamed one was'
 
 
 def check_the_converter_drops_only_what_nothing_read():
