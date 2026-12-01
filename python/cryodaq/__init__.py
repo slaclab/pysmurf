@@ -44,11 +44,11 @@
 #-----------------------------------------------------------------------------
 
 from cryodaq import config, platform, timing, tracking
-from cryodaq._errors import ConfigError, ConnectError, CryodaqError, UnresolvedName
+from cryodaq._errors import ConfigError, ConnectError, CryodaqError, SetupError, UnresolvedName
 from cryodaq._session import (LOG_ERROR, LOG_INFO, LOG_USER, NullPublisher,
                               Paths, Session, ValidationReport, connect,
                               endpoint_of)
-from cryodaq._setup import configure_server, run_server_procedure, setup
+from cryodaq._setup import CONFIGURE_TIMEOUT_S, configure_server, setup
 from cryodaq.config import Resolved
 from cryodaq.platform import COMMAND, PROCESS, VALUE, PlatformMap
 
@@ -57,13 +57,13 @@ __all__ = [
     'connect', 'Session', 'Paths', 'ValidationReport', 'NullPublisher',
     'endpoint_of',
     # setting a system up
-    'setup', 'configure_server', 'run_server_procedure', 'tracking', 'timing',
+    'setup', 'configure_server', 'CONFIGURE_TIMEOUT_S', 'tracking', 'timing',
     # configuration
     'config', 'Resolved',
     # the map
     'platform', 'PlatformMap', 'VALUE', 'COMMAND', 'PROCESS',
     # errors
-    'CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError',
+    'CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError', 'SetupError',
     # logging levels
     'LOG_ERROR', 'LOG_INFO', 'LOG_USER',
 ]

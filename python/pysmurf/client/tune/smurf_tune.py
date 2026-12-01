@@ -3217,7 +3217,7 @@ class SmurfTuneMixin(SmurfBase):
         band : int, optional, default 2
            The band whose digitizer rate sets the DSP clock.
         write_log : bool, optional, default False
-           Kept for callers that pass it; every write is logged.
+           Kept for callers that pass it; nothing reads it.
 
         Raises
         ------

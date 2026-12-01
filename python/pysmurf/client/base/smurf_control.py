@@ -23,6 +23,7 @@ import time
 import numpy as np
 
 import cryodaq
+import pysmurf
 from pysmurf.client import config as smurf_config
 from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
 from pysmurf.client.command.smurf_atca_monitor import SmurfAtcaMonitorMixin
@@ -340,9 +341,11 @@ class SmurfControl(SmurfCommandMixin,
         off, the flux ramp set up, the data stream turned on, the data
         processor's payload size and channel mask set, the TES biases
         zeroed, the cryostat card's amplifier defaults where a card is
-        present, and the timing reference selected. The readout's part is
-        :func:`cryodaq.setup`; the TES biases and the cryostat card are this
-        application's steps in it.
+        present, and the timing reference selected. What runs is
+        :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup` with the
+        application's two steps -- given this client's live per-band values
+        and its methods for the two steps; this method turns its outcome into
+        the ``bool`` callers expect, and pauses hardware logging around it.
 
         If system configuration fails, returns `False`, otherwise
         returns `True`. A failure is reported by the server with the name of
@@ -351,7 +354,8 @@ class SmurfControl(SmurfCommandMixin,
         Args
         ----
         write_log : bool, optional, default True
-            Kept for callers that pass it; every write is logged.
+            Kept for callers that pass it; nothing reads it. The setup logs
+            its steps rather than every register write.
         payload_size : int, optional, default 2048
             The starting size of the payload.
         force_configure : bool, optional, default False
@@ -375,7 +379,8 @@ class SmurfControl(SmurfCommandMixin,
 
         See Also
         --------
-        :func:`cryodaq.setup` : What this runs.
+        :func:`pysmurf.setup` : What this runs.
+        :func:`cryodaq.setup` : The readout's part of it.
         :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_defaults_pv` : Runs the server's procedure alone.
         """
         # If active, disable hardware logging while doing setup. Whatever
@@ -390,13 +395,20 @@ class SmurfControl(SmurfCommandMixin,
             # The per-band values are the live tables, not the file's: a caller
             # may have changed one since (a delay it measured). The record is
             # the file's resolution either way.
-            return cryodaq.setup(
+            pysmurf.setup(
                 self._session, self.config, bands=self._per_band_values(),
                 force=force_configure, payload_size=payload_size,
-                application_steps=(('detector biases off', self.set_tes_bias_off),
-                                   ('cryostat card defaults', self._cryocard_defaults)),
-                extra={'pysmurf_version': self.get_pysmurf_version(),
-                       'config_file': self._cfg_file})
+                detectors_off=self.set_tes_bias_off,
+                cryocard_defaults=self._cryocard_defaults,
+                config_file=self._cfg_file)
+            return True
+        except cryodaq.SetupError as e:
+            self.log(f'\033[91m{e}\033[00m', self.LOG_ERROR)
+            if not e.refused:
+                self.log('Setup failed!  Do not proceed; reboot or ask someone for help, and'
+                         ' report it at https://github.com/slaclab/pysmurf/issues with a state'
+                         ' dump (set_read_all/save_state).', self.LOG_ERROR)
+            return False
         finally:
             if self._hardware_logging_thread is not None:
                 self.log('Resuming hardware logging.', self.LOG_USER)

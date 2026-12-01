@@ -622,12 +622,49 @@ def check_a_refused_reattach_closes_the_session_it_opened():
     assert list(S.config.values['bands']) == [4] and S.status_dir == good.values['paths']['status']
 
 
+def check_the_application_setup_runs_the_readout_s_with_its_two_steps_then_records():
+    # pysmurf.setup is the readout's setup with the application's steps: the
+    # detector biases zeroed, then the cryostat card's defaults, run in that
+    # order after the readout's operating state and before the record, which
+    # carries the server's pysmurf version and the configuration file. The
+    # readout's setup is stood in; its own checks are in check_client_setup.py.
+    import pysmurf
+    from pysmurf import _setup as app_setup
+
+    class Sess:
+        def get(self, name):
+            assert name == 'application.version', name
+            return 'v-server'
+    seen = {}
+
+    def readout(sess, resolved, **kw):
+        seen.update(kw, sess=sess, resolved=resolved)
+        return resolved
+    off, card = object(), object()
+    saved = app_setup.cryodaq.setup
+    app_setup.cryodaq.setup = readout
+    try:
+        out = pysmurf.setup(Sess(), 'resolved', detectors_off=off, cryocard_defaults=card,
+                            bands={4: {'band_delay_us': 8.8}}, force=True, payload_size=1024,
+                            config_file='site.yaml')
+    finally:
+        app_setup.cryodaq.setup = saved
+    assert out == 'resolved' and seen['resolved'] == 'resolved'
+    assert [(name, step) for name, step in seen['application_steps']] == [
+        ('detector biases off', off), ('cryostat card defaults', card)], seen['application_steps']
+    assert seen['extra'] == {'pysmurf_version': 'v-server', 'config_file': 'site.yaml'}, seen['extra']
+    assert (seen['bands'], seen['force'], seen['payload_size']) == ({4: {'band_delay_us': 8.8}}, True, 1024)
+    assert seen['timeout'] == app_setup.cryodaq.CONFIGURE_TIMEOUT_S
+
+
 def check_setup_resumes_hardware_logging_whatever_happens():
-    # setup() pauses the hardware-logging thread for the duration of the
-    # readout's setup. Anything raising in between -- including the record
-    # written at the end -- must still resume it, or a failed setup leaves the
-    # hardware unlogged for good. The setup itself is cryodaq's, stood in here;
-    # its own checks are in check_client_setup.py.
+    # SmurfControl.setup() is the shim over pysmurf.setup: it hands over its
+    # live per-band values, its two step methods and its configuration file,
+    # turns a SetupError into False and anything recorded into True, and pauses
+    # the hardware-logging thread for the duration. Anything raising in between
+    # -- including the record written at the end -- must still resume it, or a
+    # failed setup leaves the hardware unlogged for good. pysmurf.setup is
+    # stood in here.
     from pysmurf.client.base import smurf_control
     from pysmurf.client.base.smurf_control import SmurfControl
 
@@ -643,14 +680,16 @@ def check_setup_resumes_hardware_logging_whatever_happens():
     S._session = object()
     S.config = object()
     S._cfg_file = 'site.yaml'
-    S._per_band_values = lambda: {}
-    S.get_pysmurf_version = lambda: '0'
+    S._per_band_values = lambda: {4: {'band_delay_us': 8.8}}
+    S.set_tes_bias_off = lambda: None
+    S._cryocard_defaults = lambda: None
 
     def body(sess, resolved, **kw):
-        calls.append(('body', kw['force'], kw['payload_size'], sorted(kw['extra'])))
+        calls.append(('body', kw['force'], kw['payload_size'], kw['bands'], kw['config_file'],
+                      kw['detectors_off'] is S.set_tes_bias_off, kw['cryocard_defaults'] is S._cryocard_defaults))
         raise Boom()
-    saved = smurf_control.cryodaq.setup
-    smurf_control.cryodaq.setup = body
+    saved = smurf_control.pysmurf.setup
+    smurf_control.pysmurf.setup = body
     try:
         try:
             S.setup(payload_size=1024, force_configure=True)
@@ -658,14 +697,21 @@ def check_setup_resumes_hardware_logging_whatever_happens():
             pass
         else:
             raise AssertionError('the failure was swallowed')
-        assert calls == ['pause', ('body', True, 1024, ['config_file', 'pysmurf_version']), 'resume'], calls
-        # And a body that returns hands its verdict through, still resuming.
+        assert calls == ['pause', ('body', True, 1024, {4: {'band_delay_us': 8.8}}, 'site.yaml', True, True),
+                         'resume'], calls
+        # A refusal from cryodaq is the legacy False, logged, still resuming.
         del calls[:]
-        smurf_control.cryodaq.setup = lambda sess, resolved, **kw: False
+
+        def refuse(sess, resolved, **kw):
+            raise smurf_control.cryodaq.SetupError('stood-in refusal')
+        smurf_control.pysmurf.setup = refuse
         assert S.setup() is False
         assert calls == ['pause', 'resume'], calls
+        # And a setup that ran is True.
+        smurf_control.pysmurf.setup = lambda sess, resolved, **kw: resolved
+        assert S.setup() is True
     finally:
-        smurf_control.cryodaq.setup = saved
+        smurf_control.pysmurf.setup = saved
 
 
 def check_a_write_into_a_per_band_property_persists():

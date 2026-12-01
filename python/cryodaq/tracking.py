@@ -23,6 +23,7 @@
 import math
 from typing import Any, Optional
 
+from cryodaq import timing
 from cryodaq._session import LOG_USER
 
 __all__ = ['set_flux_ramp', 'TIMING_RAMP_RATES_KHZ', 'HIGH_CYCLE', 'LOW_CYCLE', 'PULSE_WIDTH',
@@ -41,7 +42,7 @@ MODE_CONTROL = 0
 
 
 def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, *,
-                  counter_bits: int, df_range: float = 0.1, band: int = 2) -> None:
+                  counter_bits: int, df_range: float = 0.1, band: Optional[int] = None) -> None:
     """Set the flux ramp sawtooth's rate and amplitude.
 
     The reset rate must divide the DSP clock: a rate that does not is
@@ -65,7 +66,8 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
         If the fraction of full scale achievable differs from the one asked
         for by more than this, the ramp is left off and ValueError raised.
     band : int, optional
-        The band whose digitizer rate sets the DSP clock; every band shares it.
+        The band whose digitizer rate sets the DSP clock; every band shares
+        it, so by default the first band this tree has.
 
     Raises
     ------
@@ -77,6 +79,8 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
     # Off while the parameters change.
     sess.set('flux_ramp.enable', 0)
 
+    if band is None:
+        band = sess.indices('band')[0]
     digitizer_mhz = sess.get(f'band[{band}].digitizer_rate_mhz')
     dsp_clock_mhz = digitizer_mhz / 2
 
@@ -113,12 +117,12 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
     sess.set('flux_ramp.enable_trigger', 1)
     # The timing system, when it triggers the ramp, overrides the internal
     # counter: the rate is then one of the few it has programmed.
-    if sess.get('flux_ramp.start_mode') == 1:
+    if sess.get('flux_ramp.start_mode') == timing.RAMP_TIMING:
         selector = timing_rate_selector(reset_rate_khz)
         if selector is None:
-            log.log(LOG_USER, "Reset rate not allowed! Look up help for allowed values")
-            print("Rate requested is not allowed by timing triggers. Allowed rates are "
-                  "1, 2, 3, 4, 5, 6, 8, 10, 12, 15kHz only")
+            log.log(LOG_USER, "Reset rate %s kHz is not one the timing system can trigger (%s kHz); "
+                    "the rate selector is left as it was", reset_rate_khz,
+                    ', '.join(str(r) for r in TIMING_RAMP_RATES_KHZ))
         else:
             sess.set('timing.evr_channel[0].rate_select', selector)
 

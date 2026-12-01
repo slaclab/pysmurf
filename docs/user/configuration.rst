@@ -97,12 +97,14 @@ What ``setup()`` does
 ``setDefaults`` process, which ``set_defaults_pv()`` runs alone): the server
 loads the register layers it was started with and, on a carrier with
 converter cards, resets the converters before the load and checks their links
-after it. That leaves every firmware register at the population's default.
+after it; then it routes the timing system's trigger to the flux ramp and, on a
+carrier with an RTM, resets the RTM. That leaves every firmware register at
+the population's default.
 The layers are the server's, not the client's, so a server that reports the
 procedure has already run -- started with ``--configure``, or set up before --
 is not made to run it again unless ``force_configure=True``.
 ``setup()`` then writes this file's per-band values over those defaults,
-routes the triggers, sets the flux ramp up, turns the stream on, sets the
+sets the flux ramp up, turns the stream on, sets the
 processor's payload size and channel mask, zeroes the detector biases, sets
 the cryostat card's amplifier defaults where a card is present, and selects
 the timing reference. It returns ``False``, saying why, when the server
