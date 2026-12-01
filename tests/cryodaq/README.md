@@ -303,6 +303,18 @@ a timing mode selected is the mode read back on both the AMC carrier (clock chip
 RFSoC (none), slot 2 cannot take backplane timing, and an unknown mode is refused; the application's
 steps run after every readout write and before the record, and one that raises leaves no record.
 
+### check_session_writes.py
+
+This script checks the one rule a write through the session keeps: a value the register can hold is
+written whatever Python or NumPy type it arrives in, and one it cannot hold exactly is refused rather
+than rounded or wrapped. rogue writes a register only from its own Python type (an integer register
+refuses a float, even a whole one, and a NumPy integer; an array register an array of another dtype; a
+list-valued server variable an array), and the session converts from the register's declared type --
+the one thing a client can see of a register over the link. The conversion rules run without NumPy or
+rogue (CI's client job); with NumPy the array rules run too; with rogue the converted values are
+written to real registers of each shape over a VirtualClient and read back, and the raw values rogue
+refuses are shown to be refused, so that the conversion is seen to be needed (CI's server job).
+
 ### check_config_resolves.py
 
 This script checks `cryodaq.config` and the session's record/reattach path, with synthetic fixtures

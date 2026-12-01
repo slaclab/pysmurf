@@ -22,3 +22,8 @@ smurf_config_properties
 -----------------------
 .. automodule:: pysmurf.client.base.smurf_config_properties
     :members:
+
+setup
+-----
+.. automodule:: pysmurf._setup
+    :members: setup, DETECTORS_OFF, CRYOCARD_DEFAULTS

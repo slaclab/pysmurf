@@ -70,6 +70,7 @@ import threading
 import time
 import zipfile
 
+import numpy as np
 import pyrogue as pr
 import pyrogue.interfaces
 
@@ -547,6 +548,63 @@ def check_a_recorded_configuration_is_read_back_from_the_server():
             SESSION.set(name, '')
 
 
+def check_the_readouts_setup_writes_its_operating_state_to_real_registers():
+    """``cryodaq.setup`` over this tree: every value it writes lands, in the register's type, and reads back.
+
+    The stand-in checks hold setup to its order and its decisions; this holds
+    its writes to rogue, which takes a register's value only in the register's
+    own type. The server reports itself configured (set from its side above),
+    so the server's half is skipped as on a server started with ``--configure``
+    and the client's half runs: per-band values, tones off, the flux ramp, the
+    stream, the record. The per-band geometry the formulas read is the band
+    devices' own, so nothing is planted.
+    """
+    import tempfile
+    from cryodaq import config
+    bands = list(SESSION.indices('band'))
+    block = {'feedback_enable': 1, 'feedback_polarity': 1, 'feedback_gain': 256, 'feedback_limit_khz': 225.0,
+             'att_uc': 12, 'att_dc': 0, 'trigger_reset_delay': 60, 'lms_gain': 7, 'band_delay_us': 2.4,
+             'gradient_descent_gain': 0.05, 'gradient_descent_averages': 2, 'gradient_descent_converge_hz': 0.02,
+             'gradient_descent_momentum': 1, 'gradient_descent_step_hz': 0.005, 'gradient_descent_beta': 0.4,
+             'eta_scan_averages': 2, 'eta_scan_del_f': 40000}
+    values = {'attenuator': {'att1': 0, 'att2': 1, 'att3': 2, 'att4': 3},
+              'flux_ramp': {'num_flux_ramp_counter_bits': 32}, 'timing': {'timing_reference': None},
+              'tune': {'fraction_full_scale': 0.495, 'reset_rate_khz': 4.0},
+              # A whole float for an integer register and a NumPy integer, as a file or a caller produces them.
+              'bands': {b: dict(block, lms_gain=7.0, trigger_reset_delay=np.int64(60)) for b in bands}}
+    resolved = config.Resolved(values=values, provenance={}, hash=config.hash_of(values), layers=('t1',))
+    status = tempfile.mkdtemp(prefix='cryodaq_t1_setup_')
+    saved_paths = SESSION.paths
+    SESSION.paths = cryodaq.Paths(status, status, status, status, status)
+    try:
+        assert SESSION.resolved_config() is None, 'a record was already on the server'
+        assert cryodaq.setup(SESSION, resolved, payload_size=1024) is resolved
+        for b in bands:
+            assert SESSION.get(f'band[{b}].lms.gain') == 7 and SESSION.get(f'band[{b}].trigger_reset_delay') == 60
+            assert SESSION.get(f'band[{b}].feedback.gain') == 256
+            assert abs(SESSION.get(f'band[{b}].delay_us') - 2.4) < 0.05, SESSION.get(f'band[{b}].delay_us')
+            n = int(SESSION.get(f'band[{b}].n_channels'))
+            assert list(SESSION.get(f'band[{b}].tone.amplitude')) == [0] * n
+            assert list(SESSION.get(f'band[{b}].feedback.enable_array')) == [0] * n
+        assert SESSION.get('stream.enable') == 1 and SESSION.get('stream.payload_size') == 1024
+        assert list(SESSION.get('stream.channel_mask')) == [0]
+        assert SESSION.get('flux_ramp.ramp_max_cnt') == 76799, SESSION.get('flux_ramp.ramp_max_cnt')
+        assert SESSION.resolved_config().hash == resolved.hash, 'the record was not written'
+        # Refused the second time without force. (Forced, it would run the server's
+        # procedure, which this tree has no register layers for.)
+        try:
+            cryodaq.setup(SESSION, resolved)
+        except cryodaq.SetupError as e:
+            assert e.refused, e
+        else:
+            raise AssertionError('a second setup was not refused')
+    finally:
+        SESSION.paths = saved_paths
+        SESSION.clear_config()
+        for name in ('application_config.resolved', 'application_config.hash', 'application_config.written_at'):
+            SESSION.set(name, '')
+
+
 def check_reading_and_writing_by_name():
     """set() then get() on the same name round trips through the register."""
     name = f"band[{BAND}].ops.gradient_descent.max_iters"
@@ -554,6 +612,19 @@ def check_reading_and_writing_by_name():
     try:
         SESSION.set(name, 7)
         assert SESSION.get(name) == 7, SESSION.get(name)
+        # The value arrives in the register's type unless the caller skips the
+        # conversion, in which case rogue judges the type itself.
+        SESSION.set(name, np.int64(8))
+        assert SESSION.get(name) == 8
+        try:
+            SESSION.set(name, np.int64(9), convert=False)
+        except Exception:
+            pass
+        else:
+            raise AssertionError('rogue took a NumPy integer raw: is the conversion still needed?')
+        assert SESSION.get(name) == 8
+        SESSION.set(name, 10, convert=False)
+        assert SESSION.get(name) == 10
     finally:
         SESSION.set(name, original)
 

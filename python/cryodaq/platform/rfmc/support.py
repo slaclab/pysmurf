@@ -30,7 +30,7 @@ import time
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 from cryodaq._errors import ConnectError
-from cryodaq.platform import rfmc
+from cryodaq.platform import _umux_support, rfmc
 from cryodaq.server._setup import PlatformSupport, Setup, StepError, load_layers
 
 _log = logging.getLogger(__name__)
@@ -99,6 +99,8 @@ class RfmcSetup(Setup):
                 ('read all', root.ReadAll),
                 ('sync converter tiles', lambda: self.sync_converter_tiles(carrier, rfdc)),
                 ('load layers', lambda: load_layers(root, self.layers)),
+                ('route triggers', lambda: _umux_support.route_triggers(root, rfmc.CARRIER)),
+                ('reset RTM', lambda: _umux_support.reset_rtm(root)),
                 ('reset counters', root.CountReset),
                 ('reset DSP cores', lambda: self.reset_dsp_cores(root)),
                 ('freeze ADC calibration', lambda: self.freeze_adc_calibration(root)))

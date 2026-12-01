@@ -421,7 +421,8 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
     reset pulse on every band the build carries -- with every wait bounded, the
     backplane routed to the receiver's crossbar output, the tile groups the
     firmware uses, and polling off throughout. The firmware's final health
-    check is left out, as the carrier's was. After that, the firmware's own
+    check is left out, as the carrier's was; the flux ramp's trigger is routed
+    and the RTM's CPLD reset after the load, as on the carrier. After that, the firmware's own
     train-and-freeze of the converter's background calibration (the package's
     `train_adc_cal`, run on this tree's top level, stood in for here) and a
     read-back of the freeze it left with the training level it returned.
@@ -464,6 +465,15 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
             ('call', f'{rfdc}.Mts.SyncDacTiles'),
             ('call', f'{rfdc}.Mts.SyncAdcTiles'),
             ('load', 'd.yml'),
+            # The flux ramp's trigger routed on this tree's own timing device (the
+            # package's defaults layer carries the same values; the procedure states them).
+            ('set', rfmc.CARRIER.EVR_CHANNEL_DEST_TYPE.format(evr_channel=0), 'All'),
+            ('set', rfmc.CARRIER.EVR_CHANNEL_DEST_SEL.format(evr_channel=0), 0),
+            ('set', rfmc.CARRIER.EVR_TRIGGER_WIDTH.format(evr_trigger=0), 10),
+            ('set', rfmc.CARRIER.EVR_TRIGGER_ENABLE.format(evr_trigger=0), True),
+            ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[0].TriggerHwArm', 0),
+            ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm', 0),
+            ('call', 'AMCc.FpgaTopLevel.AppTop.AppCore.RtmCryoDet.resetRtm'),   # the RTM's CPLD reset, its registers rewritten
             ('call', 'AMCc.CountReset'),
             ('get', rfmc.FIRMWARE_BAND_MASK),                        # which bands the build carries
         ] + dsp_resets + [                                           # one dspReset pulse per band
@@ -474,7 +484,7 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
         ]
         assert root.log == expected, f'version 0x{version:08x}:\n' + '\n'.join(f'  {e}' for e in root.log)
         assert load.loads == [('d.yml',)]
-        assert setup.progress == [('total', 11)] + ['step'] * 11, setup.progress
+        assert setup.progress == [('total', 13)] + ['step'] * 13, setup.progress
         # The RFMC has no JESD links and never touches a verdict.
         assert setup.status.JesdStatus.values == []
     # A reset that does not come back, a clock that does not lock, no clock
@@ -581,14 +591,29 @@ def check_the_carrier_sequence_is_the_witnessed_one():
     assert [e[2] for e in dac_resets] == [1] * 4 + [0] * 4, dac_resets
     # Both layers in one load, after the resets; the links read after the load.
     assert loads == [('d.yml', 's.yml')], loads
-    sets = [e for e in log if e[0] == 'set']
-    assert sets[-1] == dac_resets[-1], f"something was written after the converter resets: {sets[-1]}"
     reads = [c for c in calls if c.endswith('JesdRx.ReadDevice')]
     assert len(reads) == 2, f"{len(reads)} device reads for two bays"
-    # The order, as a sequence of kinds: read, every reset write, the one load, the link reads.
-    kinds = [e[0] if e[0] != 'call' else ('read_all' if e[1] == 'AMCc.ReadAll' else 'link_read')
+    # After the links are judged: the flux ramp's trigger routed (timing channel 0
+    # selecting every destination, trigger 0 wide enough to be seen and enabled,
+    # both bays' acquisition triggers disarmed), then the RTM reset by the
+    # firmware's own command. Nothing else is written after the converter resets.
+    routed = [e for e in log if e[0] == 'set' and ('EvrV2' in e[1] or 'TriggerHwArm' in e[1])]
+    evr = amc.CARRIER
+    assert routed == [('set', evr.EVR_CHANNEL_DEST_TYPE.format(evr_channel=0), 'All'),
+                      ('set', evr.EVR_CHANNEL_DEST_SEL.format(evr_channel=0), 0),
+                      ('set', evr.EVR_TRIGGER_WIDTH.format(evr_trigger=0), 10),
+                      ('set', evr.EVR_TRIGGER_ENABLE.format(evr_trigger=0), True),
+                      ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[0].TriggerHwArm', 0),
+                      ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm', 0)], routed
+    assert calls[-1] == 'AMCc.FpgaTopLevel.AppTop.AppCore.RtmCryoDet.resetRtm', calls[-1]
+    sets = [e for e in log if e[0] == 'set']
+    assert sets[-len(routed):] == routed and len(sets) == len(enables) + len(dac_resets) + len(routed), sets
+    # The order, as a sequence of kinds: read, every reset write, the one load, the
+    # link reads, the trigger routing, the RTM reset.
+    kinds = [e[0] if e[0] != 'call' else {'AMCc.ReadAll': 'read_all'}.get(e[1], 'link_read' if 'Jesd' in e[1] else 'rtm_reset')
              for e in log]
-    expected = ['read_all'] + ['set'] * (len(enables) + len(dac_resets)) + ['load'] + ['link_read'] * 2
+    expected = (['read_all'] + ['set'] * (len(enables) + len(dac_resets)) + ['load'] + ['link_read'] * 2 +
+                ['set'] * len(routed) + ['rtm_reset'])
     assert kinds == expected, kinds
 
 
@@ -600,18 +625,23 @@ def check_the_carrier_skips_an_unpopulated_bay():
     with StoodInLoad(_setup) as load:
         run_on(procedure(_setup, 'amc'), root)
     touched = {e[1] for e in root.log if e[0] in ('set', 'call')}
-    # Bay 1's devices are MicrowaveMuxCore[1] and AppTopJesd[1]; DAC 1 of bay 0 is not.
-    assert not [p for p in touched if '[1].' in p], touched
+    # Bay 1's devices are MicrowaveMuxCore[1] and AppTopJesd[1]; DAC 1 of bay 0 is
+    # not, and nor is the carrier's acquisition mux for bay 1, disarmed whether or
+    # not a card is in the bay.
+    assert not [p for p in touched if '[1].' in p and 'DaqMuxV2' not in p], touched
+    assert 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm' in touched
     assert [e for e in root.log if e[0] == 'set' and 'dacReset' in e[1]], 'bay 0 was not reset'
     assert load.loads == [('a.yml',)]
 
 
-def check_the_platform_without_links_loads_the_layers_alone():
+def check_the_platform_without_links_loads_the_layers_then_routes_the_triggers():
     log, loads = run_procedure('rfsoc')
     assert loads == [('a.yml',)], loads
     calls = [e[1] for e in log if e[0] == 'call']
-    assert calls == ['AMCc.ReadAll'], calls
-    assert not [e for e in log if e[0] == 'set'], 'the platform without converter cards wrote a register'
+    assert calls == ['AMCc.ReadAll'], f"{calls}: no converters to reset, no RTM to reset"
+    sets = [e for e in log if e[0] == 'set']
+    assert len(sets) == 6 and all('EvrV2' in e[1] or 'TriggerHwArm' in e[1] for e in sets), sets
+    assert log.index(sets[0]) > log.index(('load', 'a.yml')), 'the triggers were routed before the layers loaded'
 
 
 def check_the_link_check_judges_lanes_as_witnessed():
@@ -873,7 +903,7 @@ def check_a_failing_step_ends_the_procedure_unconfigured():
         raise AssertionError('a failing read was not reported')
     assert again.status.JesdStatus.values == [_setup.amc.AmcSetup.JESD_LOCKED, _setup.amc.AmcSetup.JESD_UNLOCKED], again.status.JesdStatus.values
     # Four steps declared each run; the good run stepped through all four, the bad one through none.
-    assert again.progress == [('total', 4)] + ['step'] * 4 + [('total', 4)], again.progress
+    assert again.progress == [('total', 6)] + ['step'] * 6 + [('total', 6)], again.progress
     # A firmware without the health check has a status of 'Not found', which the outcome leaves alone.
     old = procedure(_setup, 'amc')
     old.given_status.JesdStatus = Flag(_setup.amc.AmcSetup.JESD_NOT_FOUND)

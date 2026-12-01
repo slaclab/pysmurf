@@ -193,6 +193,17 @@ jobs:
           docker container exec server \
             /bin/bash -c "cd /usr/local/src/pysmurf && python3 tests/cryodaq/check_setup_steps.py"
 
+      # - Check that a write through the session lands in a register of each
+      #   shape the trees have -- integer and float scalars, booleans, per-channel
+      #   arrays, a list-valued server variable -- from every Python and NumPy
+      #   type a caller produces, over a VirtualClient as a session writes, and
+      #   that the raw values rogue refuses are still refused (so the conversion
+      #   is seen to be needed). Needs rogue, so it runs here.
+      - name: Check the session's writes against real registers
+        run: |
+          docker container exec server \
+            /bin/bash -c "cd /usr/local/src/pysmurf && python3 tests/cryodaq/check_session_writes.py"
+
       # - Check what the server launcher decides from a crate slot -- address,
       #   lane, bays, defaults, firmware, reboot -- replayed from recorded
       #   shelf-manager answers and compared with what the bash launcher it
@@ -376,6 +387,14 @@ jobs:
       # session, so this needs neither rogue nor the client's plotting stack.
       - name: Check the client's setup over the session
         run: python3 tests/cryodaq/check_client_setup.py
+
+      # A write through the session arrives in the register's own type whatever
+      # Python type produced the value, and a value the register cannot hold
+      # exactly is refused rather than rounded or wrapped. The conversion rules
+      # run here without NumPy or rogue (the array rules and the writes to
+      # real registers run in the server container, where both are).
+      - name: Check the session's write conversions
+        run: python3 tests/cryodaq/check_session_writes.py
 
       # A configuration split over layers resolves to what the equivalent single
       # file does, every key names the layer that set it, and the record of what

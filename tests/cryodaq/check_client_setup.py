@@ -20,8 +20,8 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'python'))
 
 import cryodaq  # noqa: E402
-from cryodaq import config, platform, timing, tracking  # noqa: E402
-from cryodaq._setup import feedback_limit_register  # noqa: E402
+from cryodaq import SetupError, config, platform, timing, tracking  # noqa: E402
+from cryodaq._setup import BAND_REGISTERS, CONFIGURATION_KEYS, feedback_limit_register  # noqa: E402
 
 BAND = 4
 # The band-4 values of a typical site file, every per-band key setup() writes.
@@ -80,6 +80,7 @@ class Session:
         self.log = logging.getLogger('check_client_setup')
         self.values = {**GEOMETRY, **(values or {})}
         self.values.setdefault('application.configured', configured)
+        self.values.setdefault('application.enabled_bays', [0, 1])
         self.values.setdefault('ops.setup.message', 'Done')
         self._configuring = list(configuring)
         self._record = record
@@ -145,8 +146,18 @@ class Session:
 
 
 def ok_setup(sess, **kwargs):
-    assert cryodaq.setup(sess, resolved(), **kwargs) is True, 'setup() did not succeed'
+    cfg = resolved()
+    assert cryodaq.setup(sess, cfg, **kwargs) is cfg, 'setup() did not return the configuration it recorded'
     return sess
+
+
+def refused(fn, *args, **kwargs):
+    """The SetupError ``fn`` raises, or an AssertionError that it did not."""
+    try:
+        fn(*args, **kwargs)
+    except SetupError as e:
+        return e
+    raise AssertionError(f'{getattr(fn, "__name__", fn)} was not refused')
 
 
 def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
@@ -160,7 +171,7 @@ def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
     assert 'ops.setup.start' not in sess.calls, 'and its layers are not loaded again when it reports itself configured'
 
     again = Session(configured=True, record=resolved())
-    assert cryodaq.setup(again, resolved()) is False, 'a second setup on a set-up server must be refused'
+    assert 'force=True' in str(refused(cryodaq.setup, again, resolved())), 'a second setup on a set-up server must be refused, saying how to force it'
     assert again.writes == [] and again.cleared == 0, 'and nothing touched'
 
     forced = ok_setup(Session(configured=True, record=resolved()), force=True)
@@ -168,8 +179,11 @@ def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
 
     # Forced, the record is not read at all: one the server holds but that
     # cannot be decoded is replaced, not a wall.
+    sess = Session(configured=True, record=resolved())
+    assert refused(cryodaq.setup, sess, resolved()).refused, 'an already-set-up system is a refusal, not a failure'
     broken = Session(configured=True, record=ValueError('malformed record'))
-    assert cryodaq.setup(broken, resolved(), force=True) is True, 'a forced setup must not read the record it replaces'
+    cryodaq.setup(broken, resolved(), force=True)
+    assert len(broken.records) == 1, 'a forced setup must not read the record it replaces'
 
 
 def check_the_server_is_waited_for_before_its_verdict_is_read():
@@ -178,31 +192,32 @@ def check_the_server_is_waited_for_before_its_verdict_is_read():
     # while the in-progress flag is up. Not configured, the procedure runs,
     # after the same wait, bounded as given.
     sess = Session(configured=True, configuring=(True, True, False))
-    assert cryodaq.configure_server(sess, poll=0.001) is True
+    cryodaq.configure_server(sess, poll=0.001)
     assert sess.reads[:4] == ['application.configuring'] * 3 + ['application.configured'], sess.reads
     assert sess.calls == [], 'a configured server is not made to load its layers again'
 
     sess = Session(configured=False)
-    assert cryodaq.configure_server(sess, poll=0.001) is True
+    cryodaq.configure_server(sess, poll=0.001)
     assert sess.calls == ['ops.setup.start'], 'an unconfigured server runs its procedure'
     assert sess.reads == ['application.configuring', 'application.configured'] * 2, \
         f'the wait and the flag, the start, then the wait and the verdict: {sess.reads}'
 
     sess = Session(configured=False)
     sess.values['ops.setup.message'] = 'Error: load layers: stood-in load failed'
-    assert cryodaq.configure_server(sess, poll=0.001) is False, 'and its failure is the verdict'
-    assert 'ops.setup.message' in sess.reads, 'the failure is read for the log'
+    e = refused(cryodaq.configure_server, sess, poll=0.001)
+    assert 'Error: load layers: stood-in load failed' in str(e), f'the refusal must carry the server\'s message: {e}'
+    assert not e.refused, 'a procedure the server fails is a failure, not a refusal'
 
     # A server still configuring when the bound runs out is not driven, and
     # its verdict is not read.
     sess = Session(configured=True, configuring=[True] * 1000)
-    assert cryodaq.configure_server(sess, timeout=0.01, poll=0.001) is False
+    assert 'still configuring' in str(refused(cryodaq.configure_server, sess, timeout=0.01, poll=0.001))
     assert 'application.configured' not in sess.reads and sess.calls == []
 
     # The failed procedure ends the setup with no record.
     sess = Session(configured=False)
     sess.values['ops.setup.message'] = 'Error: stood-in'
-    assert cryodaq.setup(sess, resolved()) is False
+    refused(cryodaq.setup, sess, resolved())
     assert sess.records == [] and sess.cleared == 1, 'a failed setup left a record, or did not clear the old one'
 
 
@@ -221,16 +236,23 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     named = resolved()
     named.values['bands'][BAND]['iq_swap_out'] = 1
     sess = Session(values=GEOMETRY)
-    assert cryodaq.setup(sess, named) is True
+    cryodaq.setup(sess, named)
     assert sess.written(f'band[{BAND}].dsp.iq_swap_out') == [1] and sess.written(f'band[{BAND}].dsp.iq_swap_in') == []
 
     # A value a caller supplies in place of the configuration's is what is
     # written; the record is the configuration.
     sess = Session(values=GEOMETRY)
     cfg = resolved()
-    assert cryodaq.setup(sess, cfg, bands={BAND: {'band_delay_us': 8.8}}) is True
+    assert cryodaq.setup(sess, cfg, bands={BAND: {'band_delay_us': 8.8}}) is cfg
     assert sess.written(f'band[{BAND}].delay_us') == [8.8]
     assert sess.records[0][0] is cfg and sess.records[0][0].values['bands'][BAND]['band_delay_us'] == 2.4
+
+    # No band configured: refused before anything is touched.
+    empty = Session(values=GEOMETRY)
+    none = resolved()
+    none.values['bands'] = {}
+    e = refused(cryodaq.setup, empty, none)
+    assert e.refused and empty.cleared == 0 and empty.writes == [], 'a configuration with no band was acted on'
 
 
 def check_hardware_the_platform_does_not_declare_is_not_written():
@@ -240,8 +262,11 @@ def check_hardware_the_platform_does_not_declare_is_not_written():
     amc = ok_setup(Session('umux-amc', values=GEOMETRY))
     assert amc.written('bay[1].attenuator[1].uc') == [12] and amc.written('bay[1].attenuator[1].dc') == [0], \
         'band 4 is bay 1, and att1 is wired to band 0 of its bay'
-    assert amc.written('bay[0].daq.trigger_hw_arm') == [0] and amc.written('bay[1].daq.trigger_hw_arm') == [0]
-    assert amc.calls.count('rtm.reset') == 1, 'the RTM reset is a command, run once'
+    # The flux ramp's trigger is routed and the RTM reset by the server's own
+    # procedure; the client's half writes neither.
+    routed = ('timing.evr_trigger', 'timing.evr_channel[0].dest', 'bay[0].daq', 'bay[1].daq', 'rtm.cpld_reset')
+    assert not [n for n, _ in amc.writes if n.startswith(routed)], [n for n, _ in amc.writes if n.startswith(routed)]
+    assert 'rtm.reset' not in amc.calls, 'the RTM reset is the server procedure\'s step'
 
     rfsoc = ok_setup(Session('umux-rfsoc', values=GEOMETRY))
     assert not any('attenuator' in n for n, _ in rfsoc.writes), 'the RFSoC has no attenuators to write'
@@ -268,6 +293,11 @@ def check_the_flux_ramp_takes_the_values_the_formulas_give():
     assert abs(achieved - 0.495) < 1e-5
     assert sess.written('flux_ramp.enable_trigger') == [1]
     assert sess.written('timing.evr_channel[0].rate_select') == [], 'internal triggering selects no timing rate'
+
+    # With no band named, the digitizer rate of the first band the tree has.
+    sess = Session(values=GEOMETRY)
+    tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32)
+    assert sess.reads[0] == f'band[{BAND}].digitizer_rate_mhz', sess.reads[:2]
 
     # Triggered by the timing system, the rate is one of its selector's.
     sess = Session(values={**GEOMETRY, 'flux_ramp.start_mode': 1})
@@ -328,14 +358,18 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     sess = ok_setup(Session(values={**GEOMETRY, 'carrier.slot_number': 3}), )
     assert not any('crossbar' in n for n, _ in sess.writes), 'no reference named, none selected'
     sess = Session(values={**GEOMETRY, 'carrier.slot_number': 3, 'timing.rx_link_up': 1})
-    assert cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'})) is True
+    cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'}))
     assert timing.mode(sess) == 'backplane'
-    try:
-        cryodaq.setup(Session(values=GEOMETRY), resolved(**{'timing.timing_reference': 'gps'}))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError('an unknown timing reference was accepted')
+    bad = Session(values=GEOMETRY)
+    e = refused(cryodaq.setup, bad, resolved(**{'timing.timing_reference': 'gps'}))
+    assert e.refused and bad.cleared == 0 and bad.writes == [], 'an unknown timing reference was acted on'
+
+    # Only the bays the server reports enabled have a clock chip to configure.
+    one = Session(values={'carrier.slot_number': 3, 'timing.rx_link_up': 1, 'application.enabled_bays': [1]})
+    timing.select(one, 'ext_ref')
+    clocks = sorted({n for n, _ in one.writes if 'clock' in n})
+    assert clocks == ['bay[1].clock.enable', 'bay[1].clock_input.enable', 'bay[1].clock_input.select'], clocks
+    assert timing.mode(one) == 'ext_ref'
 
 
 def check_application_steps_run_before_the_record_and_a_failure_leaves_none():
@@ -347,7 +381,7 @@ def check_application_steps_run_before_the_record_and_a_failure_leaves_none():
     sess.record_config = lambda resolved, extra=None: order.append('record') or pathlib.Path('/r')
     steps = (('biases off', lambda: order.append(('biases', len(sess.writes)))),
              ('cryostat card', lambda: order.append('card')))
-    assert cryodaq.setup(sess, resolved(), application_steps=steps, extra={'who': 'check'}) is True
+    cryodaq.setup(sess, resolved(), application_steps=steps, extra={'who': 'check'})
     assert order[0][0] == 'biases' and order[1:] == ['card', 'record'], order
     assert order[0][1] == len(sess.writes), 'the steps run after every readout write'
 
@@ -366,12 +400,40 @@ def check_application_steps_run_before_the_record_and_a_failure_leaves_none():
     assert sess.records == [] and sess.cleared == 1
 
 
+def check_every_key_setup_reads_is_a_documented_core_key():
+    # The sections setup reads from an application's configuration are the
+    # core's, and are listed in one place for the application to lay out. The
+    # keys the function actually reads -- measured by giving it a resolution
+    # that records every lookup -- are all listed, and the list names nothing
+    # the function does not read.
+    looked_up = set()
+
+    class Recording(config.Resolved):
+        def get(self, key, default=None):
+            looked_up.add(key)
+            return config.Resolved.get(self, key, default)
+    cfg = resolved()
+    recording = Recording(cfg.values, cfg.provenance, cfg.hash, cfg.layers)
+    cryodaq.setup(Session(values=GEOMETRY), recording)
+    documented = set(CONFIGURATION_KEYS)
+    for key in looked_up:
+        assert key in documented, f'setup() reads {key!r}, which CONFIGURATION_KEYS does not list'
+    # The per-band and attenuator sections are read as mappings, not through get().
+    assert cfg.values['bands'] and cfg.values['attenuator']
+    assert 'bands.<n>.<key>' in documented and 'attenuator.att<k>' in documented
+    assert documented - looked_up == {'bands.<n>.<key>', 'attenuator.att<k>'}, \
+        f'CONFIGURATION_KEYS lists keys setup() does not read: {documented - looked_up}'
+    assert all(key in BAND_REGISTERS_KEYS for key in BAND_BLOCK if key in BAND_REGISTERS_KEYS)
+
+
+BAND_REGISTERS_KEYS = tuple(key for key, _ in BAND_REGISTERS)
+
+
 def check_the_record_carries_what_the_application_stored_beside_it():
     sess = ok_setup(Session(values=GEOMETRY), extra={'pysmurf_version': '1.0', 'config_file': 'site.yaml'})
     (recorded, extra), = sess.records
     assert recorded.hash == 'stood-in-hash' and extra == {'pysmurf_version': '1.0', 'config_file': 'site.yaml'}
     assert sess.cleared == 1, 'the old record is cleared before the hardware changes'
-    assert sess.writes.index(('stream.enable', 1)) < len(sess.writes)
 
 
 def main():

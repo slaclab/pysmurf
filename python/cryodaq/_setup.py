@@ -8,20 +8,23 @@
 # Description:
 #    Setting a readout system up, from the client's side. The server owns the
 #    configuration procedure -- its register layers loaded, its converter links
-#    checked -- and this runs it and waits for it. What follows is the client's:
-#    the values this site sets differently from the layers' defaults, written
-#    per band; the triggers routed; every tone off; the flux ramp set up; the
-#    data stream enabled with its payload size and channel mask; the timing
-#    reference selected; and the configuration recorded on the server, so a
-#    client that connects later starts from the same resolution.
+#    checked, the flux ramp's trigger routed, the RTM reset -- and this runs it
+#    and waits for it. What follows is the client's: the values this site sets
+#    differently from the layers' defaults, written per band; every tone off;
+#    the flux ramp set up; the data path enabled with its payload size and
+#    channel mask (nothing streams until a caller starts it); the timing
+#    reference selected; and the configuration
+#    recorded on the server, so a client that connects later starts from the
+#    same resolution.
 #
-#    The values come from a resolved configuration (cryodaq.config): the
-#    per-band section ``bands.<n>``, the flux ramp's rate and amplitude under
-#    ``tune``, the counter width under ``flux_ramp``, the reference under
-#    ``timing`` and the attenuator wiring under ``attenuator``. What an
-#    application brings to its default state as part of setting up -- detector
-#    biases, amplifier gates -- it passes in as steps, run before the record is
-#    written.
+#    The values come from a resolved configuration (cryodaq.config). The
+#    sections setup reads are the readout core's -- they describe the readout,
+#    not a detector -- and their layout is fixed here (CONFIGURATION_KEYS): an
+#    application's configuration carries them under these names, as it carries
+#    the core's directories under ``paths`` (cryodaq.Paths), and adds its own
+#    sections beside them. What an application brings to its default state as
+#    part of setting up -- detector biases, amplifier gates -- it passes in as
+#    steps, run before the record is written.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -35,19 +38,32 @@ import math
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
-
 from cryodaq import config, timing, tracking
-from cryodaq._session import LOG_ERROR, LOG_INFO, LOG_USER
+from cryodaq._errors import SetupError
+from cryodaq._session import LOG_INFO, LOG_USER
 
-__all__ = ['setup', 'configure_server', 'run_server_procedure', 'BAND_REGISTERS', 'OPTIONAL_BAND_KEYS',
-           'feedback_limit_register', 'CONFIGURE_TIMEOUT_S', 'POLL_S']
+__all__ = ['setup', 'configure_server', 'CONFIGURATION_KEYS', 'BAND_REGISTERS',
+           'OPTIONAL_BAND_KEYS', 'feedback_limit_register', 'CONFIGURE_TIMEOUT_S', 'POLL_S']
 
 #: How long the server's procedure is given, and how long a procedure already
 #: under way when setup starts is waited for.
 CONFIGURE_TIMEOUT_S = 300.0
 #: Seconds between reads of the server's in-progress flag while waiting.
 POLL_S = 0.2
+
+#: The configuration the readout core's setup reads, by dotted key: the core's
+#: sections of an application's configuration, fixed here so that every
+#: application lays them out the same way. ``bands.<n>`` holds one block per
+#: band to set up, with the keys of `BAND_REGISTERS` plus ``att_uc`` and
+#: ``att_dc``; the rest are single values.
+CONFIGURATION_KEYS: Mapping[str, str] = {
+    'bands.<n>.<key>': 'per-band values, one block per band; the keys of BAND_REGISTERS, att_uc, att_dc',
+    'attenuator.att<k>': 'the band (0..3 within a bay) attenuator k (1..4) is wired to; the same in both bays',
+    'tune.reset_rate_khz': 'flux ramp reset rate, kHz',
+    'tune.fraction_full_scale': 'flux ramp amplitude as a fraction of the DAC full scale',
+    'flux_ramp.num_flux_ramp_counter_bits': 'width of the flux ramp counter, 20 or 32',
+    'timing.timing_reference': "where the carrier takes its timing from, one of cryodaq.timing.MODES, or null",
+}
 
 #: The per-band configuration keys and the register each is written to, in the
 #: order they are written. ``feedback_limit_khz`` is converted to the register's
@@ -79,12 +95,6 @@ OPTIONAL_BAND_KEYS = ('iq_swap_in', 'iq_swap_out')
 # Hardware some platforms do not have, asked of the platform map by the name
 # that would be written.
 ATTENUATORS = 'bay[*].attenuator[*].uc'
-TRIGGER_ARM = 'bay[*].daq.trigger_hw_arm'
-CPLD_RESET = 'rtm.cpld_reset'
-
-# What the trigger chain is set to: a width that makes triggering work, the
-# event channel selecting every destination, the ramp trigger enabled.
-TRIGGER_WIDTH = 10
 
 Step = Tuple[str, Callable[[], None]]
 
@@ -115,7 +125,11 @@ def attenuator_of(values: Mapping[str, Any], band: int) -> int:
 
 
 def bay_of(band: int) -> int:
-    """The bay a band's converters are in: four bands per bay."""
+    """The bay a band's converters are in: four bands per bay.
+
+    True of every carrier so far; a platform laid out otherwise would make
+    this the platform map's to answer.
+    """
     return band // 4
 
 
@@ -128,27 +142,18 @@ def _wait_not_configuring(sess: Any, timeout: float, poll: float) -> None:
         time.sleep(min(poll, left))
 
 
-def _write_array(sess: Any, name: str, values: Any) -> None:
-    # An array register takes an array of its own type and nothing else; the
-    # value is cast to the type the register holds, as writes by name have
-    # always done.
-    node = sess.node(name)
-    current = node.value()
-    if isinstance(current, np.ndarray):
-        values = np.asarray(values).astype(current.dtype)
-    sess.set(name, values)
-
-
 def configure_server(sess: Any, *, force: bool = False, timeout: float = CONFIGURE_TIMEOUT_S,
-                     poll: float = POLL_S) -> bool:
+                     poll: float = POLL_S) -> None:
     """Run the server's configuration procedure, unless it has already run.
 
     A server that is configuring right now -- started with ``--configure``
     moments ago, or driven by another client -- is waited for before its
-    verdict is read. The register layers are the server's: a server that has
-    run its procedure reports itself configured and is not made to load them
-    again unless ``force``. The procedure's own message names the step that
-    failed.
+    verdict is read. The procedure is the platform's: its register layers
+    loaded, its converters brought up and checked where it has them, the
+    timing system's trigger routed to the flux ramp, its RTM reset where it
+    has one. A server that has run it reports itself configured and is not
+    made to run it again unless ``force``. The procedure's own message names
+    the step that failed.
 
     Parameters
     ----------
@@ -164,27 +169,28 @@ def configure_server(sess: Any, *, force: bool = False, timeout: float = CONFIGU
     poll : float, optional
         Seconds between reads of the in-progress flag.
 
-    Returns
-    -------
-    bool
-        True when the server is configured.
+    Raises
+    ------
+    SetupError
+        If the server is still configuring when ``timeout`` runs out, or its
+        procedure has not ended when ``timeout`` runs out again, or ended with
+        the system unconfigured; then the message is the server's, naming the
+        step that failed.
     """
     log = sess.log
     try:
         _wait_not_configuring(sess, timeout, poll)
     except TimeoutError:
-        log.log(LOG_ERROR, "The server was still configuring after %s seconds.", timeout)
-        return False
+        raise SetupError(f"the server was still configuring after {timeout:g} s") from None
 
     if sess.get('application.configured') and not force:
         log.log(LOG_USER, "Server already configured by its own procedure; the register layers "
                 "are left as loaded. Pass force=True to load them again.")
-        return True
+        return
+    _run_server_procedure(sess, timeout=timeout, poll=poll)
 
-    return run_server_procedure(sess, timeout=timeout, poll=poll)
 
-
-def run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, poll: float = POLL_S) -> bool:
+def _run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, poll: float = POLL_S) -> None:
     """Run the server's configuration procedure now and wait for its verdict.
 
     The procedure takes no parameter: the register layers are the server's,
@@ -202,10 +208,12 @@ def run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, pol
     poll : float, optional
         Seconds between reads of the in-progress flag.
 
-    Returns
-    -------
-    bool
-        True when the procedure ended with the system configured.
+    Raises
+    ------
+    SetupError
+        If the procedure has not ended when ``timeout`` runs out, or ended
+        with the system unconfigured; then the message is the server's,
+        naming the step that failed.
     """
     log = sess.log
     started = time.time()
@@ -214,40 +222,33 @@ def run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, pol
     try:
         _wait_not_configuring(sess, timeout, poll)
     except TimeoutError:
-        log.log(LOG_ERROR, "The system configuration did not finish after %s seconds.", timeout)
-        return False
+        raise SetupError(f"the server's configuration procedure did not finish after {timeout:g} s") from None
     success = bool(sess.get('application.configured'))
     log.log(LOG_USER, "System configuration finished after %d seconds. The final state was %s.",
             int(time.time() - started), success)
     if not success:
-        message = sess.get('ops.setup.message')
-        log.log(LOG_ERROR, "ERROR : System configuration/setDefaults failed (%s)!  Do not proceed!  "
-                "Reboot or ask someone for help.  You are strongly encouraged to report this as an "
-                "issue on the pysmurf github repo at https://github.com/slaclab/pysmurf/issues "
-                "(please provide a state dump using the pysmurf set_read_all/save_state functions).",
-                message)
-        log.log(LOG_ERROR, "Setup failed!")
-    return success
+        raise SetupError(f"the server's configuration procedure failed: {sess.get('ops.setup.message')}")
 
 
 def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
           force: bool = False, payload_size: int = 2048, timeout: float = CONFIGURE_TIMEOUT_S,
-          application_steps: Sequence[Step] = (), extra: Optional[Mapping[str, Any]] = None) -> bool:
+          application_steps: Sequence[Step] = (), extra: Optional[Mapping[str, Any]] = None) -> config.Resolved:
     """Set the system up: the server's procedure, then the operating state, then the record.
 
-    Refused -- False, with the reason logged -- when a setup has already
-    configured the system while this server has been up, unless ``force``: the
-    record this function writes at the end is what says so. It does not
-    survive a server restart, and it is not the server's own configured flag,
-    which a server started with ``--configure`` raises before any client's
-    half has been applied.
+    Refused when a setup has already configured the system while this server
+    has been up, unless ``force``: the record this function writes at the end
+    is what says so. It does not survive a server restart, and it is not the
+    server's own configured flag, which a server started with ``--configure``
+    raises before any client's half has been applied.
 
     Parameters
     ----------
     sess : Session
         The system.
     resolved : Resolved
-        The configuration: what is written, and what is recorded.
+        The configuration: what is written, and what is recorded. The keys read
+        are `CONFIGURATION_KEYS`; the application's other sections travel with
+        it into the record untouched.
     bands : mapping, optional
         Band to ``{key: value}``: per-band values to write in place of the
         configuration's, for a caller that has changed one since -- a delay
@@ -256,7 +257,8 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         Set up again a system a setup has already configured, and make the
         server load its register layers again when it already has.
     payload_size : int, optional
-        The data stream's payload size.
+        The data path's payload size: how many channels each frame carries.
+        Setting up enables the path and does not start a stream.
     timeout : float, optional
         Seconds the server's procedure is given.
     application_steps : sequence of tuple, optional
@@ -269,19 +271,35 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
 
     Returns
     -------
-    bool
-        True when the system was set up and recorded.
+    Resolved
+        The configuration recorded: ``resolved`` itself.
+
+    Raises
+    ------
+    SetupError
+        Refused (``refused``): the configuration names no band or an unknown
+        timing reference, or the system is already set up and ``force`` is not
+        given -- nothing is touched. Failed: the server's procedure fails or
+        outlasts ``timeout`` -- nothing is recorded.
     """
     log = sess.log
+    values = resolved.values
+    configured_bands = sorted(values['bands'])
+    reference = resolved.get('timing.timing_reference')
+    # What the configuration must have is judged before anything is touched.
+    if not configured_bands:
+        raise SetupError("the configuration names no band to set up", refused=True)
+    if reference is not None and reference not in timing.MODES:
+        raise SetupError(f"timing.timing_reference {reference!r} is not one of {list(timing.MODES)}",
+                         refused=True)
     # The flag is checked first: a forced setup replaces whatever record the
     # server holds without reading it, so a record that cannot be decoded does
     # not stand in the way of the setup that would clear it.
     if force:
-        log.log(LOG_USER, "System already set up, but will configure again since force=%s.", force)
+        log.log(LOG_USER, "Setting up again (force=True) whatever the server holds.")
     elif sess.resolved_config() is not None:
-        log.log(LOG_ERROR, "\033[91mSystem already set up once while this Rogue server has been up.\033[00m")
-        log.log(LOG_ERROR, "\033[91mIf you really want to configure again, run setup with force=True.\033[00m")
-        return False
+        raise SetupError("the system was already set up once while this server has been up; "
+                         "pass force=True to set it up again", refused=True)
 
     log.log(LOG_USER, "Setting up...")
     # From here the hardware is being changed, so whatever the server recorded
@@ -289,12 +307,9 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     # success, and a setup that fails part-way leaves none.
     sess.clear_config()
 
-    if not configure_server(sess, force=force, timeout=timeout):
-        return False
+    configure_server(sess, force=force, timeout=timeout)
 
-    values = resolved.values
     overrides = bands or {}
-    configured_bands = sorted(values['bands'])
 
     def value(band: int, key: str) -> Any:
         if band in overrides and key in overrides[band]:
@@ -319,39 +334,24 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
             sess.set(f'bay[{bay}].attenuator[{att}].uc', value(band, 'att_uc'))
             sess.set(f'bay[{bay}].attenuator[{att}].dc', value(band, 'att_dc'))
 
-    if TRIGGER_ARM in sess.pmap:
-        # Both bays, whether or not a converter card is in them.
-        for bay in sess.indices('bay'):
-            sess.set(f'bay[{bay}].daq.trigger_hw_arm', 0)
-
-    sess.set('timing.evr_trigger[0].width', TRIGGER_WIDTH)
-    sess.set('timing.evr_trigger[0].enable', 1)
-    # "All" selects every destination: the beam logic is irrelevant here.
-    sess.set('timing.evr_channel[0].dest_type', 'All')
-    sess.set('timing.evr_channel[0].dest_sel', 0x0)
-    sess.set('flux_ramp.enable_trigger', 1)
-
-    if CPLD_RESET in sess.pmap:
-        sess.set('rtm.cpld_reset', 0)
-        sess.call('rtm.reset', 1)
-
     log.log(LOG_INFO, "Turning off tones")
     for band in configured_bands:
-        zeros = np.zeros(sess.get(f'band[{band}].n_channels'), dtype=np.uint32)
-        _write_array(sess, f'band[{band}].tone.amplitude', zeros)
-        _write_array(sess, f'band[{band}].feedback.enable_array', zeros)
-    log.log(LOG_INFO, "Turning off flux ramp")
-    sess.set('flux_ramp.enable', 0)
+        zeros = [0] * int(sess.get(f'band[{band}].n_channels'))
+        sess.set(f'band[{band}].tone.amplitude', zeros)
+        sess.set(f'band[{band}].feedback.enable_array', zeros)
 
-    # The flux ramp from the configuration; off first, set up second.
-    sess.set('flux_ramp.enable', 0)
+    # The flux ramp from the configuration (turned off first, inside).
     tracking.set_flux_ramp(sess, resolved.get('tune.reset_rate_khz'), resolved.get('tune.fraction_full_scale'),
-                           counter_bits=resolved.get('flux_ramp.num_flux_ramp_counter_bits'))
+                           counter_bits=resolved.get('flux_ramp.num_flux_ramp_counter_bits'),
+                           band=configured_bands[0])
 
-    # The data stream on, with its payload size and a mask of one channel.
+    # The data path enabled: the firmware frames each flux ramp period into
+    # the processor, with this payload size and a mask of one channel. Nothing
+    # is written or sent anywhere by this; a caller opens a file or starts a
+    # stream for that.
     sess.set('stream.enable', 1)
     sess.set('stream.payload_size', payload_size)
-    _write_array(sess, 'stream.channel_mask', [0])
+    sess.set('stream.channel_mask', [0])
 
     for name, step in application_steps:
         log.log(LOG_INFO, "setup: %s", name)
@@ -359,11 +359,7 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
 
     # To take science data, each slot receives timing from the backplane or
     # the rear module's fibre; the front-panel external reference also serves.
-    reference = resolved.get('timing.timing_reference')
     if reference is not None:
-        if reference not in timing.MODES:
-            raise ValueError(f"timing_reference in cfg file (={reference}) not in "
-                             f"timing_options={list(timing.MODES)}")
         log.log(LOG_USER, "Configuring the system to take timing from %s", reference)
         timing.select(sess, reference)
 
@@ -374,4 +370,4 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     # overridden: a value changed on an instance is not configuration.
     record = sess.record_config(resolved, extra=extra)
     log.log(LOG_INFO, "Recorded the resolved configuration; %s", record)
-    return True
+    return resolved

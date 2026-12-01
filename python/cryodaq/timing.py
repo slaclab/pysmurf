@@ -51,16 +51,17 @@ LINK_SETTLE_S = 1.0
 
 
 def clock_bays(sess: Any) -> List[int]:
-    """The bays whose converter clock chip this tree has.
+    """The bays whose converter clock chip is to be configured.
 
-    A carrier timed from the AMC's clock chips has one per populated bay; a
-    carrier whose converters are clocked from the board itself has none, and
-    its timing mode is the crossbar's and the triggers' alone.
+    A carrier timed from the AMC's clock chips has one per enabled bay -- the
+    bays the server reports enabled, which is what it built the tree with; a
+    carrier whose converters are clocked from the board itself declares no
+    clock chip, and its timing mode is the crossbar's and the triggers' alone.
     """
     if CLOCK_INPUT_NAMES[0].replace('{bay}', '*') not in sess.pmap:
         return []
-    return [bay for bay in sess.indices('bay')
-            if sess.validate([name.format(bay=bay) for name in CLOCK_INPUT_NAMES]).ok]
+    present = sess.indices('bay')
+    return [int(bay) for bay in sess.get('application.enabled_bays') if bay in present]
 
 
 def mode(sess: Any) -> Optional[str]:
@@ -93,8 +94,7 @@ def mode(sess: Any) -> Optional[str]:
         if crossbar == CROSSBAR['backplane']:
             found = 'backplane'
         if sess.get('timing.rx_link_up') != 1:
-            sess.log.log(LOG_ERROR, "\033[91mConfigured for %s timing but not receiving external "
-                         "timing data.\033[0m", found)
+            sess.log.log(LOG_ERROR, "Configured for %s timing but not receiving external timing data.", found)
         return found
     return None
 
@@ -121,7 +121,7 @@ def select(sess: Any, wanted: str) -> None:
         One of `MODES`.
     """
     if wanted not in MODES:
-        raise ValueError(f"\033[91mRequested timing mode={wanted} unknown.\033[0m")
+        raise ValueError(f"timing mode {wanted!r} is not one of {list(MODES)}")
     log = sess.log
     current = mode(sess)
     if wanted == current:
@@ -137,8 +137,8 @@ def select(sess: Any, wanted: str) -> None:
         sess.set(f'bay[{bay}].clock.enable', 1)
 
     if wanted == 'backplane' and slot == 2:
-        log.log(LOG_ERROR, "\033[91mSystem is in slot 2, which cannot be configured for backplane "
-                "timing.  Will configure for fiber timing instead.\033[0m")
+        log.log(LOG_ERROR, "System is in slot 2, which cannot be configured for backplane timing.  "
+                "Will configure for fiber timing instead.")
         wanted = 'fiber'
 
     if wanted == 'ext_ref':
@@ -154,9 +154,14 @@ def select(sess: Any, wanted: str) -> None:
 
     for index, value in enumerate(CROSSBAR[wanted]):
         sess.set(f'crossbar.output[{index}].config', value)
-    # The trigger logic has two halves: event selection ("channel"), here a
-    # rate marker with no selection on beam destination ("All"), and pulse
-    # generation ("trigger"), listening to that channel.
+    # The trigger firmware has two halves (Matt Weaver): event selection, the
+    # "channel" -- a rate marker or sequence bit, optionally AND-ed with a
+    # selection on the presence of beam at a destination, which is what
+    # DestType chooses and "All" (better read as "don't care") declines -- and
+    # pulse generation, the "trigger", listening to that channel with its own
+    # delay, width and polarity. Each half has its own enable. DestType is an
+    # enumeration whose "All" is 2, not 0: a rogue 4 EPICS client mapped it
+    # wrongly, which is why it is written by name here.
     sess.set('timing.evr_channel[0].enable', True)
     sess.set('timing.evr_channel[0].dest_type', 'All')
     sess.set('timing.evr_trigger[0].enable', True)
@@ -166,5 +171,4 @@ def select(sess: Any, wanted: str) -> None:
             sess.set(name.format(bay=bay), value)
     time.sleep(LINK_SETTLE_S)
     if sess.get('timing.rx_link_up') != 1:
-        log.log(LOG_ERROR, "\033[91mConfigured for %s timing but not receiving external timing "
-                "data.\033[0m", wanted)
+        log.log(LOG_ERROR, "Configured for %s timing but not receiving external timing data.", wanted)

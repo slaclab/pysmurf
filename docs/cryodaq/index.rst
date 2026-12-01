@@ -40,18 +40,17 @@ Session
     :members: connect, Session, Paths, ValidationReport, endpoint_of
     :undoc-members:
 
-Setting a system up
+Setting up a system
 -------------------
 
-The server owns the configuration procedure -- its register layers loaded,
-its converter links checked -- and ``setup`` runs it and waits for it, then
-does the client's half from a resolved configuration: the per-band values this
-site sets, the triggers, every tone off, the flux ramp, the data stream, the
-timing reference, and the record of what was applied. An application passes in
-what it brings to its default state as steps, run before the record.
+``setup`` runs the server's configuration procedure and waits for it, then puts
+the readout in its operating state from a resolved configuration and records
+what it applied; the sections it reads are listed in ``CONFIGURATION_KEYS``.
+An application passes what it brings to its default state as steps:
+:func:`pysmurf.setup` is pysmurf's, and ``SmurfControl.setup()`` calls that.
 
 .. automodule:: cryodaq._setup
-    :members: setup, configure_server, run_server_procedure, BAND_REGISTERS,
+    :members: setup, configure_server, CONFIGURATION_KEYS, BAND_REGISTERS,
               OPTIONAL_BAND_KEYS, feedback_limit_register
     :undoc-members:
 

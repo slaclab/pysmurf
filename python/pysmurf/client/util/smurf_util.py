@@ -4918,7 +4918,7 @@ class SmurfUtilMixin(SmurfBase):
             The timing mode to configure the system with.  Currently
             valid options are "ext_ref", "backplane", or "fiber".
         write_log : bool, optional, default False
-            Kept for callers that pass it; every write is logged.
+            Kept for callers that pass it; nothing reads it.
 
         See Also
         --------

@@ -725,7 +725,9 @@ class SmurfCommandMixin(SmurfBase):
         Starts the rogue `setDefaults` process -- the register layers
         loaded and the converter links checked -- and waits for it to
         end. It takes no parameter: the layers are the server's, named
-        when it was started. Forwards to :func:`cryodaq.run_server_procedure`.
+        when it was started. Forwards to :func:`cryodaq.configure_server`
+        with ``force``: a procedure already under way is waited for
+        first, then the procedure is run whatever the server reports.
 
         Args
         ----
@@ -752,7 +754,12 @@ class SmurfCommandMixin(SmurfBase):
                 configuration process.
 
         """
-        return cryodaq.run_server_procedure(self._session, timeout=max_timeout_sec)
+        try:
+            cryodaq.configure_server(self._session, force=True, timeout=max_timeout_sec)
+        except cryodaq.SetupError as e:
+            self.log(str(e), self.LOG_ERROR)
+            return False
+        return True
 
     def set_read_all(self, **kwargs):
         r"""Reads all registers from hardware into the rogue server cache.
