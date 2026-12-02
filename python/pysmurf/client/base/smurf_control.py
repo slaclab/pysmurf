@@ -394,7 +394,10 @@ class SmurfControl(SmurfCommandMixin,
         try:
             # The per-band values are the live tables, not the file's: a caller
             # may have changed one since (a delay it measured). The record is
-            # the file's resolution either way.
+            # the file's resolution either way. The flux ramp amplitude is the
+            # configuration's: the old setup() wrote the instance's live value,
+            # which tracking_setup() moves; setup applies the configuration,
+            # and a measured amplitude has the record to travel in.
             pysmurf.setup(
                 self._session, self.config, bands=self._per_band_values(),
                 force=force_configure, payload_size=payload_size,
