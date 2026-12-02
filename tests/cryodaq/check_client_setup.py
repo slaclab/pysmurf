@@ -384,6 +384,18 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'}))
     assert timing.mode(sess) == 'backplane'
 
+    # The timing source is selected before the flux ramp is set up, with the
+    # ramp off, so that on a board that was triggering its ramp internally the
+    # rate the timing system triggers is programmed from the configured rate
+    # (4 kHz is selector 6); selected after, the selector kept its reset value.
+    names = [n for n, _ in sess.writes]
+    off, source, ramp, selector = (names.index('flux_ramp.enable'), names.index('flux_ramp.start_mode'),
+                                   names.index('flux_ramp.ramp_max_cnt'), names.index('timing.evr_channel[0].rate_select'))
+    assert off < source < ramp < selector, f'order: off {off}, source {source}, ramp {ramp}, selector {selector}'
+    assert sess.written('timing.evr_channel[0].rate_select') == [6], sess.written('timing.evr_channel[0].rate_select')
+    assert sess.written('flux_ramp.start_mode') == [timing.RAMP_TIMING]
+    internal = ok_setup(Session(values={**GEOMETRY, 'carrier.slot_number': 3}))
+    assert internal.written('timing.evr_channel[0].rate_select') == [], 'an internally triggered ramp has no timing rate'
     bad = Session(values=GEOMETRY)
     e = refused(cryodaq.setup, bad, resolved(**{'timing.timing_reference': 'gps'}))
     assert e.refused and bad.cleared == 0 and bad.writes == [], 'an unknown timing reference was acted on'
