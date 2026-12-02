@@ -122,6 +122,11 @@ class Resolved:
     hash: str
     layers: Tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        # Keys are text (the loader makes a file's so); a resolution built by hand
+        # with an integer key would answer None to every dotted path into it.
+        _refuse_non_text_keys(self.values)
+
     def get(self, key: str, default: Any = None) -> Any:
         """The value at a dotted key.
 
@@ -134,14 +139,8 @@ class Resolved:
         """
         node: Any = self.values
         for part in key.split('.'):
-            if not isinstance(node, Mapping):
+            if not isinstance(node, Mapping) or part not in node:
                 return default
-            if part not in node:
-                # A validator may have made numeric keys int (``bands: {4: ...}``);
-                # the dotted path is text either way.
-                if not (part.isdigit() and int(part) in node):
-                    return default
-                part = int(part)  # type: ignore[assignment]
             node = node[part]
         return node
 
@@ -211,10 +210,14 @@ class Resolved:
         ConfigError
             If ``data['hash']`` is present and is not the hash of ``data['values']``.
 
+        Notes
+        -----
         The hash covers the values, which are what is acted on; provenance and
-        layers are carried as recorded, not checked against them.
+        layers are carried as recorded, not checked against them. Keys are
+        text in a resolution as they are in JSON (the loader reads a file's
+        ``4:`` as ``'4'``), so nothing is converted on the way back.
         """
-        values = data['values']
+        values = dict(data['values'])
         recorded = data.get('hash')
         computed = hash_of(values)
         if recorded is not None and recorded != computed:
@@ -237,20 +240,17 @@ class Resolved:
 
 def _with_leaf(values: Mapping[str, Any], parts: List[str], value: Any, *,
                create: bool = False) -> Dict[str, Any]:
-    """A copy of ``values`` with the leaf at ``parts`` replaced; numeric keys are matched as ``get`` does.
+    """A copy of ``values`` with the leaf at ``parts`` replaced.
 
-    With ``create``, mappings missing along the way are made, a key of digits
-    becoming an ``int`` as YAML would read it (``bands: {0: ...}``), so the
-    result merges with a file's values rather than beside them; without it the
+    With ``create``, mappings missing along the way are made; without it the
     path must exist, as ``get`` found it.
     """
     out = dict(values)
     head = parts[0]
-    key: Any = head if head in out else int(head) if head.isdigit() and (create or int(head) in out) else head
     if len(parts) == 1:
-        out[key] = value
+        out[head] = value
     else:
-        out[key] = _with_leaf(out.get(key, {}) if create else out[key], parts[1:], value, create=create)
+        out[head] = _with_leaf(out.get(head, {}) if create else out[head], parts[1:], value, create=create)
     return out
 
 
@@ -347,8 +347,7 @@ def _load_layer(layer: Layer, base: Optional[Path],
                 name: str = DEFAULT_LAYER) -> Tuple[str, Dict[str, Any], Dict[str, int]]:
     """A layer's name, its mapping and its key lines; a mapping is named ``name`` and has no lines."""
     if isinstance(layer, Mapping):
-        _refuse_dotted_keys(name, layer)
-        return name, dict(layer), {}
+        return name, _text_keys(name, layer), {}
     path = Path(layer)
     if base is not None and not path.is_absolute():
         path = (base / path)
@@ -359,22 +358,63 @@ def _load_layer(layer: Layer, base: Optional[Path],
     if not isinstance(data, Mapping):
         raise ConfigError(str(path), reason=f"a configuration layer is a mapping, not "
                           f"{type(data).__name__}")
-    _refuse_dotted_keys(str(path), data)
-    return str(path), dict(data), lines
+    return str(path), _text_keys(str(path), data), lines
 
 
-def _refuse_dotted_keys(name: str, values: Mapping[str, Any], prefix: str = '') -> None:
-    """A key with a ``.`` in it is refused: the dot is how a leaf is addressed.
+def _text_keys(name: str, values: Mapping[Any, Any], prefix: str = '') -> Dict[str, Any]:
+    """``values`` with every key text, at every depth, or a refusal naming the key.
 
-    Provenance, ``Resolved.get`` and the record all name a leaf by its dotted
-    path, so ``a.b: 1`` beside ``a: {b: 2}`` would be two leaves with one name.
+    A configuration's keys are text, as JSON writes them and as a dotted path
+    spells them. YAML reads ``4:`` as an integer, and that is the one
+    conversion made here: ``'4'``, the band's number as written. A key of any
+    other kind -- ``4.5:``, ``yes:``, ``~:`` -- is refused rather than spelled
+    some way the author did not write. Refused too are the same key under two
+    spellings (``4:`` beside ``'4':``), rather than one entry silently
+    replacing the other, and a key with a ``.`` in it: the dot is how
+    provenance, ``Resolved.get`` and the record address a leaf, so ``a.b: 1``
+    beside ``a: {b: 2}`` would be two leaves with one name.
+
+    What the parser merges before this sees it -- ``1:`` beside ``true:`` or
+    ``1.0:`` (one Python key), or a key written twice -- is not caught; a file
+    that does so is not supported and resolves to the entry the parser kept.
     """
+    out: Dict[str, Any] = {}
     for key, value in values.items():
-        if '.' in str(key):
+        if isinstance(key, int) and not isinstance(key, bool):
+            key = str(key)
+        if not isinstance(key, str):
+            raise ConfigError(name, key=f"{prefix}{key}",
+                              reason=f"a key is a word or an integer, not {key!r}")
+        if '.' in key:
             raise ConfigError(name, key=f"{prefix}{key}",
                               reason="a key may not contain '.'; nest it instead")
-        if isinstance(value, Mapping):
-            _refuse_dotted_keys(name, value, f"{prefix}{key}.")
+        if key in out:
+            raise ConfigError(name, key=f"{prefix}{key}",
+                              reason='given twice; an integer and its text are one key')
+        out[key] = _text_values(name, value, f"{prefix}{key}")
+    return out
+
+
+def _refuse_non_text_keys(value: Any, key: str = '') -> None:
+    """Refuse, by dotted key, a mapping key in ``value`` that is not text, at any depth."""
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ConfigError('<resolution>', key=f"{key}.{k}" if key else str(k),
+                                  reason=f"a resolution's keys are text; {k!r} is {type(k).__name__}")
+            _refuse_non_text_keys(v, f"{key}.{k}" if key else k)
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            _refuse_non_text_keys(v, f"{key}[{i}]")
+
+
+def _text_values(name: str, value: Any, key: str) -> Any:
+    """``value`` with the keys of every mapping in it text, through lists too."""
+    if isinstance(value, Mapping):
+        return _text_keys(name, value, f"{key}.")
+    if isinstance(value, list):
+        return [_text_values(name, v, f"{key}[{i}]") for i, v in enumerate(value)]
+    return value
 
 
 # --------------------------------------------------------------------------

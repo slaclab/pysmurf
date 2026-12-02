@@ -279,16 +279,23 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     Raises
     ------
     SetupError
-        Refused (``refused``): the configuration names no band or an unknown
-        timing reference, or the system is already set up and ``force`` is not
+        Refused (``refused``): the configuration names no band, keys a band
+        otherwise than by its number (``'4'``) or names an unknown timing
+        reference, or the system is already set up and ``force`` is not
         given -- nothing is touched. Failed: the server's procedure fails or
         outlasts ``timeout`` -- nothing is recorded.
     """
     log = sess.log
     values = resolved.values
-    configured_bands = sorted(values['bands'])
     reference = resolved.get('timing.timing_reference')
     # What the configuration must have is judged before anything is touched.
+    # A band is keyed by its number as text, spelled one way: '04' would list
+    # band 4 and then read none of its values.
+    for key in values['bands']:
+        if not (isinstance(key, str) and key.isdigit() and key == str(int(key))):
+            raise SetupError(f"bands.{key}: a band is keyed by its number, as '4'; {key!r} is not",
+                             refused=True)
+    configured_bands = sorted(int(band) for band in values['bands'])
     if not configured_bands:
         raise SetupError("the configuration names no band to set up", refused=True)
     if reference is not None and reference not in timing.MODES:
@@ -316,7 +323,7 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     def value(band: int, key: str) -> Any:
         if band in overrides and key in overrides[band]:
             return overrides[band][key]
-        return values['bands'][band].get(key)
+        return resolved.get(f'bands.{band}.{key}')
 
     # This site's per-band values, written over what the layers left.
     for band in configured_bands:

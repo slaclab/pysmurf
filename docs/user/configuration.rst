@@ -73,6 +73,15 @@ whole, not field by field. A key nobody sets and the default leaves ``null`` is 
 may not contain a ``.``: the dot is how a value is addressed (``bands.4.att_uc``
 below), so ``a.b: 1`` is refused -- nest it as ``a: {b: 1}``.
 
+A key is a word or an integer, written one way. An integer key is read as its
+decimal text (``4:`` is ``'4'``, the band's number as a dotted path spells it),
+and a key of any other kind (``4.5:``, ``yes:``, ``~:``) or the same key under
+two spellings (``4:`` beside ``'4':``, or ``'04'``) is refused where the loader
+can see it. YAML itself merges some of these before any check runs -- ``1:``
+beside ``true:`` or ``1.0:``, or one key written twice -- and a file that does
+so is not supported: it resolves to whichever entry the parser kept, with no
+refusal.
+
 Usage
 -----
 

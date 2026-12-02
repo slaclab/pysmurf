@@ -79,6 +79,11 @@ def _in_range(lo: int, hi: int):
     return lambda n: _is_int(n) and lo <= n < hi
 
 
+def _numbered_key(lo: int, hi: int):
+    """A table key as the core hands it: the decimal text of an integer in ``[lo, hi)``."""
+    return lambda k: isinstance(k, str) and k.isdigit() and lo <= int(k) < hi
+
+
 def _number(n: Any) -> float:
     """A finite number as float; a bool, a string or nan/inf is not one."""
     if isinstance(n, bool) or not isinstance(n, (int, float)):
@@ -147,9 +152,9 @@ def _schema():
             'high_current_mode': _bool_int,
             'pA_per_phi0': number,
             # Sixteen bias groups, sixteen PIC channels, thirty-two RTM DACs.
-            'pic_to_bias_group': {_in_range(0, 16): _in_range(0, 16)},
+            'pic_to_bias_group': {_numbered_key(0, 16): _in_range(0, 16)},
             # A list schema checks each element, not the count: say two.
-            'bias_group_to_pair': {_in_range(0, 16):
+            'bias_group_to_pair': {_numbered_key(0, 16):
                                    And([_in_range(1, 33)], lambda l: len(l) == 2,
                                        error='a bias group names two DACs, [plus, minus]')},
             'all_bias_groups': And([_in_range(0, 16)], lambda l: len(set(l)) == len(l),
@@ -176,7 +181,7 @@ def _schema():
         'tune': {'default_tune': Or(None, And(str, len)), 'fraction_full_scale': And(number, lambda f: 0 < f <= 1),
                  'reset_rate_khz': And(number, lambda f: 0 <= f <= 100)},
         'band_default': dict,
-        'bands': {_in_range(0, 8): band},
+        'bands': {_numbered_key(0, 8): band},
     })
 
 
@@ -192,7 +197,7 @@ def validate(values: Dict[str, Any]) -> Dict[str, Any]:
     -------
     dict
         The same shape, with ``band_default`` applied under every band, numbers
-        coerced to the types pysmurf uses, and band keys as ``int``.
+        coerced to the types pysmurf uses; a band's key is its number as text.
 
     Raises
     ------
@@ -209,7 +214,7 @@ def validate(values: Dict[str, Any]) -> Dict[str, Any]:
             raise ConfigInvalid(key, 'not a pysmurf configuration key')
 
     # The tables keyed by a number -- bands, PIC channels, bias groups -- take
-    # the key as YAML's `4:` or JSON's "4", and nothing else.
+    # the key as the core hands it, YAML's `4:` read as "4", and nothing else.
     if isinstance(values.get('wiring'), dict):
         for table, what, hi in (('pic_to_bias_group', 'a PIC channel', 16),
                                 ('bias_group_to_pair', 'a bias group', 16)):
@@ -248,22 +253,23 @@ def validate(values: Dict[str, Any]) -> Dict[str, Any]:
 _MAY_BE_NULL = ('tune.default_tune', 'band_delay_us')
 
 
-def _numbered(table: Dict[Any, Any], where: str, what: str, hi: int) -> Dict[int, Any]:
-    """``table`` with its keys as ``int`` in ``[0, hi)``.
+def _numbered(table: Dict[Any, Any], where: str, what: str, hi: int) -> Dict[str, Any]:
+    """``table`` with its keys the decimal text of an integer in ``[0, hi)``.
 
-    A key is an integer or a digit string; ``4.5``, ``True`` and ``'four'`` are
-    refused, and so is the same number under two spellings, rather than one
-    entry silently replacing the other.
+    A key is a digit string (or an integer, from a caller that skipped the
+    core's loader); ``'four'`` and ``-1`` are refused, and so is the same
+    number under two spellings (``'04'`` and ``'4'``), rather than one entry
+    silently replacing the other.
     """
-    out: Dict[int, Any] = {}
+    out: Dict[str, Any] = {}
     for key, value in table.items():
         number = int(key) if (isinstance(key, int) and not isinstance(key, bool)) or \
             (isinstance(key, str) and key.isdigit()) else -1
         if not 0 <= number < hi:
             raise ConfigInvalid(f"{where}.{key}", f"{what} is numbered 0-{hi - 1}")
-        if number in out:
+        if str(number) in out:
             raise ConfigInvalid(f"{where}.{key}", f"{what.split()[-1]} {number} is given twice")
-        out[number] = value
+        out[str(number)] = value
     return out
 
 
