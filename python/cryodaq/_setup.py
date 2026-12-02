@@ -349,6 +349,19 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         sess.set(f'band[{band}].tone.amplitude', zeros)
         sess.set(f'band[{band}].feedback.enable_array', zeros)
 
+    # To take science data, each slot receives timing from the backplane or
+    # the rear module's fibre; the front-panel external reference also serves.
+    # The timing source is selected before the flux ramp is set up, so that the
+    # ramp rate the timing system triggers is programmed from the configured
+    # rate (`set_flux_ramp` writes the selector only when the ramp is timed
+    # externally); selected after the ramp, a first setup would leave the
+    # selector at its reset value. The ramp is turned off beforehand so its
+    # trigger source does not change under a ramp a previous session left on.
+    if reference is not None:
+        sess.set('flux_ramp.enable', 0)
+        log.log(LOG_USER, "Configuring the system to take timing from %s", reference)
+        timing.select(sess, reference)
+
     # The flux ramp from the configuration (turned off first, inside). An
     # amplitude an operation measured since reaches here through the record
     # (`Session.record_measured`), laid over the file at the next load, not
@@ -368,12 +381,6 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     for name, step in application_steps:
         log.log(LOG_INFO, "setup: %s", name)
         step()
-
-    # To take science data, each slot receives timing from the backplane or
-    # the rear module's fibre; the front-panel external reference also serves.
-    if reference is not None:
-        log.log(LOG_USER, "Configuring the system to take timing from %s", reference)
-        timing.select(sess, reference)
 
     log.log(LOG_USER, "Done with setup.")
 
