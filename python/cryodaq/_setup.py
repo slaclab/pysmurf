@@ -349,7 +349,10 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         sess.set(f'band[{band}].tone.amplitude', zeros)
         sess.set(f'band[{band}].feedback.enable_array', zeros)
 
-    # The flux ramp from the configuration (turned off first, inside).
+    # The flux ramp from the configuration (turned off first, inside). An
+    # amplitude an operation measured since reaches here through the record
+    # (`Session.record_measured`), laid over the file at the next load, not
+    # as a value held on an instance.
     tracking.set_flux_ramp(sess, resolved.get('tune.reset_rate_khz'), resolved.get('tune.fraction_full_scale'),
                            counter_bits=resolved.get('flux_ramp.num_flux_ramp_counter_bits'),
                            band=configured_bands[0])

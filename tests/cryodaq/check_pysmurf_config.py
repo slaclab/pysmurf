@@ -667,7 +667,10 @@ def check_the_application_setup_runs_the_readout_s_with_its_two_steps_then_recor
 
 def check_setup_resumes_hardware_logging_whatever_happens():
     # SmurfControl.setup() is the shim over pysmurf.setup: it hands over its
-    # live per-band values, its two step methods and its configuration file,
+    # live per-band values (not the flux ramp amplitude: the old setup() wrote
+    # the instance's `_fraction_full_scale`, which tracking_setup() moves; the
+    # configuration's is written now, and a measured one travels in the
+    # record), its two step methods and its configuration file,
     # turns a SetupError into False and anything recorded into True, and pauses
     # the hardware-logging thread for the duration. Anything raising in between
     # -- including the record written at the end -- must still resume it, or a
@@ -689,10 +692,12 @@ def check_setup_resumes_hardware_logging_whatever_happens():
     S.config = object()
     S._cfg_file = 'site.yaml'
     S._per_band_values = lambda: {4: {'band_delay_us': 8.8}}
+    S._fraction_full_scale = 0.37
     S.set_tes_bias_off = lambda: None
     S._cryocard_defaults = lambda: None
 
     def body(sess, resolved, **kw):
+        assert 'fraction_full_scale' not in kw, 'the live amplitude is not an input to setup; the record carries a measured one'
         calls.append(('body', kw['force'], kw['payload_size'], kw['bands'], kw['config_file'],
                       kw['detectors_off'] is S.set_tes_bias_off, kw['cryocard_defaults'] is S._cryocard_defaults))
         raise Boom()
