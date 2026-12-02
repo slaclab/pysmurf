@@ -84,7 +84,7 @@ class SmurfConfigPropertiesMixin:
         self.config = config
         v = config.values
         wiring = v['wiring']
-        self._bands = sorted(v['bands'])
+        self._bands = sorted(int(band) for band in v['bands'])
         self._pA_per_phi0 = wiring['pA_per_phi0']
         self._bias_line_resistance = wiring['bias_line_resistance']
         self._high_low_current_ratio = wiring['high_low_current_ratio']
@@ -95,7 +95,7 @@ class SmurfConfigPropertiesMixin:
         # dictionary each time: callers write into them -- tracking_setup stores
         # the LMS frequency it measured, sodetlib the tone power it chose -- and
         # a copy would take the write and lose it.
-        self._per_band_tables = {key: {band: block.get(key) for band, block in v['bands'].items()}
+        self._per_band_tables = {key: {int(band): block.get(key) for band, block in v['bands'].items()}
                                  for key in PER_BAND_KEYS}
         self._amplitude_scale = self._per_band_tables['amplitude_scale']
 

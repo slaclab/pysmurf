@@ -166,6 +166,25 @@ def check_the_result_survives_a_round_trip_through_plain_data():
     assert again.hash == resolved.hash and again.layers == resolved.layers
     assert resolved.get('nested.a.b.d') == 20 and resolved.get('no.such', 'dflt') == 'dflt'
 
+    # Keys are text, as in JSON: the loader reads YAML's `4:` as '4' at any depth
+    # (through a list too), so a table keyed by band number comes back from
+    # JSON as it went in, and the hash does not move. Any other kind of key,
+    # and two spellings of one key, are refused where the file is read.
+    numbered = config.load({'bands': {4: {'delay': 2.4, 'groups': [{0: 1}]}}, 'tag': 'x'}, name='numbered')
+    assert numbered.values == {'bands': {'4': {'delay': 2.4, 'groups': [{'0': 1}]}}, 'tag': 'x'}, numbered.values
+    assert numbered.get('bands.4.delay') == 2.4
+    back = cryodaq.Resolved.from_dict(json.loads(json.dumps(numbered.to_dict(), sort_keys=True)))
+    assert back.values == numbered.values and back.hash == numbered.hash, back.values
+    for bad, said in (({'bands': {4.5: {}}}, 'integer'), ({'bands': {True: {}}}, 'integer'),
+                      ({'bands': {None: {}}}, 'integer'), ({'bands': {4: {}, '4': {}}}, 'twice'),
+                      ({'bands': {'4': {}, 4: {}}}, 'twice')):
+        try:
+            config.load(bad, name='bad')
+        except config.ConfigError as e:
+            assert said in str(e) and str(e.key).startswith('bands.'), (bad, e)
+        else:
+            raise AssertionError(f"{bad} was accepted")
+
 
 # --------------------------------------------------------------------------
 # refusals
@@ -245,9 +264,9 @@ def check_a_key_with_a_dot_is_refused_in_any_layer():
     # The default mapping is a layer too.
     e = refused(lambda: resolve(default={'m': {'n.o': 1}}), config.DEFAULT_LAYER, "'.'")
     assert e.key == 'm.n.o', e.key
-    # And a key the parser yields as a non-string with a dot in its text.
+    # A key the parser yields as a float is refused as a kind, before its text is read.
     d = with_files({'num.yaml': '4.5: {x: 1}\n'})
-    refused(lambda: config.load(d / 'num.yaml'), 'num.yaml', "'.'")
+    refused(lambda: config.load(d / 'num.yaml'), 'num.yaml', 'integer')
 
 
 def check_a_layer_that_is_not_a_mapping_is_refused():
@@ -529,13 +548,15 @@ def check_two_keys_json_would_merge_are_refused_not_dropped():
         assert e.key == 'bands.1' and 'same key in JSON' in str(e), e
     else:
         raise AssertionError("{1: 'a', '1': 'b'} hashed as one key; a value was dropped")
-    resolved = cryodaq.Resolved(values={'m': {2: 'x', '2': 'y'}}, provenance={}, hash='', layers=())
-    try:
-        resolved.to_dict()
-    except ConfigError as e:
-        assert e.key == 'm.2', e
-    else:
-        raise AssertionError('to_dict dropped a value')
+    # A resolution never holds such a pair: a key that is not text is refused when it is built.
+    for values, key in (({'m': {2: 'x', '2': 'y'}}, 'm.2'), ({'bands': {4: {}}}, 'bands.4'),
+                        ({'rows': [{'a': {0: 1}}]}, 'rows[0].a.0')):
+        try:
+            cryodaq.Resolved(values=values, provenance={}, hash='', layers=())
+        except ConfigError as e:
+            assert e.key == key and 'text' in str(e), e
+        else:
+            raise AssertionError(f'a resolution was built over the {key!r} key')
     assert config._plain({'m': {2: 'x', 3: 'y'}}) == {'m': {'2': 'x', '3': 'y'}}, 'distinct keys are fine'
 
 
@@ -935,13 +956,13 @@ def selftest():
         finally:
             _session.Session.record_config = real_record
 
-        real_refuse = config._refuse_dotted_keys
-        config._refuse_dotted_keys = lambda *a, **k: None
+        real_text_keys = config._text_keys
+        config._text_keys = lambda name, values, prefix='': dict(values)   # no refusal, no spelling
         try:
             expect_failure('a loader that lets a dotted key through is caught',
                            check_a_key_with_a_dot_is_refused_in_any_layer, 'accepted')
         finally:
-            config._refuse_dotted_keys = real_refuse
+            config._text_keys = real_text_keys
 
         real_read = config.read_record
 

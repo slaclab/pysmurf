@@ -571,7 +571,7 @@ def check_the_readouts_setup_writes_its_operating_state_to_real_registers():
               'flux_ramp': {'num_flux_ramp_counter_bits': 32}, 'timing': {'timing_reference': None},
               'tune': {'fraction_full_scale': 0.495, 'reset_rate_khz': 4.0},
               # A whole float for an integer register and a NumPy integer, as a file or a caller produces them.
-              'bands': {b: dict(block, lms_gain=7.0, trigger_reset_delay=np.int64(60)) for b in bands}}
+              'bands': {str(b): dict(block, lms_gain=7.0, trigger_reset_delay=np.int64(60)) for b in bands}}
     resolved = config.Resolved(values=values, provenance={}, hash=config.hash_of(values), layers=('t1',))
     status = tempfile.mkdtemp(prefix='cryodaq_t1_setup_')
     saved_paths = SESSION.paths

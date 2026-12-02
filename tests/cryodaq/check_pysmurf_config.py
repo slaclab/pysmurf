@@ -250,13 +250,13 @@ def check_the_default_alone_is_a_complete_template_that_needs_a_site():
 
 def check_a_minimal_configuration_resolves_with_defaults_filled():
     resolved = load_mapping(minimal())
-    band = resolved.values['bands'][4]
+    band = resolved.values['bands']['4']
     assert band['feedback_enable'] == 1 and band['feedback_polarity'] == 1, 'band_default not applied'
     assert resolved.values['wiring']['pA_per_phi0'] == 9e6
     assert resolved.values['amplifier']['hemt1']['drain_dac_num'] == 31
     assert resolved.values['paths']['tune'] == '/data/smurf_data/tune'
-    assert list(resolved.values['bands']) == [4] and isinstance(list(resolved.values['bands'])[0], int)
-    assert resolved.get('bands.4.att_uc') == 12, 'a dotted path must reach an int-keyed band'
+    assert list(resolved.values['bands']) == ['4'], 'a band is keyed by its number as text'
+    assert resolved.get('bands.4.att_uc') == 12, 'a dotted path must reach the band'
     assert resolved.get('bands.5.att_uc', 'none') == 'none'
     assert resolved.provenance['wiring.R_sh'][0] == 'in-memory'
     assert resolved.provenance['wiring.pA_per_phi0'][0] == str(DEFAULT)
@@ -303,34 +303,41 @@ def check_the_schema_refuses_bad_content_naming_the_key():
         v = minimal()
         v['wiring']['bias_group_to_pair'] = {0: pair}
         refused(v, 'wiring.bias_group_to_pair.0', 'two DACs')
-    # A band is an integer 0-7 however spelled; 4.5 is not band 4, True is not
-    # band 1, and the same band under two spellings is not two bands.
-    for key in (True, 'four', -1, None):
+    # A band is an integer 0-7; 'four' and -1 are not bands.
+    for key in ('four', -1):
         v = minimal()
         v['bands'][key] = v['bands'].pop(4)
         refused(v, f"bands.{key}", '0-7')
-    # A key with a dot in it never reaches the schema: the loader refuses it.
-    for key in (4.5, '4.0'):
+    # The core's loader refuses, before the schema: a key that is neither a word
+    # nor an integer, a key with a dot in it, and the same key under two spellings.
+    for key, said in ((4.5, 'integer'), (True, 'integer'), (None, 'integer'), ('4.0', "'.'")):
         v = minimal()
         v['bands'][key] = v['bands'].pop(4)
         try:
             load_mapping(v)
         except ConfigError as e:
-            assert e.key == f"bands.{key}" and "'.'" in str(e), e
+            assert e.key == f"bands.{key}" and said in str(e), e
         else:
             raise AssertionError(f"bands.{key} was accepted")
-    v = minimal()
-    v['bands']['4'] = dict(v['bands'][4], att_uc=1)
-    refused(v, 'bands.4', 'twice')
+    for table, key in (('bands', 4), ('wiring.pic_to_bias_group', 0)):
+        v = minimal()
+        section = v['wiring'][table.split('.')[1]] if '.' in table else v[table]
+        section[str(key)] = dict(section[key], att_uc=1) if table == 'bands' else 1
+        try:
+            load_mapping(v)
+        except ConfigError as e:
+            assert e.key == f"{table}.{key}" and 'twice' in str(e), e
+        else:
+            raise AssertionError(f"{table}.{key} under two spellings was accepted")
     v = minimal()
     v['bands']['4'] = v['bands'].pop(4)
-    assert load_mapping(v).values['bands'][4]['att_uc'] == 12, 'a digit string names its band'
+    assert load_mapping(v).values['bands']['4']['att_uc'] == 12, 'a digit string names its band'
     v = minimal()
-    v['wiring']['pic_to_bias_group'] = {0: 0, '0': 1}
-    refused(v, 'wiring.pic_to_bias_group.0', 'twice')
+    v['bands']['04'] = v['bands'].pop(4)
+    assert load_mapping(v).values['bands']['4']['att_uc'] == 12, 'the schema spells a band canonically'
     v = minimal()
-    v['wiring']['bias_group_to_pair'] = {True: [1, 2]}
-    refused(v, 'wiring.bias_group_to_pair.True', '0-15')
+    v['wiring']['bias_group_to_pair'] = {'x': [1, 2]}
+    refused(v, 'wiring.bias_group_to_pair.x', '0-15')
     v = minimal()
     v['wiring']['pic_to_bias_group'] = {16: 0}
     refused(v, 'wiring.pic_to_bias_group.16', '0-15')
@@ -412,9 +419,9 @@ def check_a_layered_site_file_resolves_over_the_default():
     (d / 'slot.yaml').write_text('inherit: site.yaml\nbands:\n  4: {att_uc: 12, att_dc: 0}\n'
                                  '  5: {att_uc: 14, att_dc: 2}\n')
     resolved = load(d / 'slot.yaml')
-    assert sorted(resolved.values['bands']) == [4, 5]
-    assert resolved.values['bands'][5]['att_uc'] == 14
-    assert resolved.values['bands'][5]['lms_gain'] == 7, 'from band_default'
+    assert sorted(resolved.values['bands']) == ['4', '5']
+    assert resolved.values['bands']['5']['att_uc'] == 14
+    assert resolved.values['bands']['5']['lms_gain'] == 7, 'from band_default'
     assert resolved.provenance['bands.5.att_uc'][0].endswith('slot.yaml')
     assert resolved.provenance['wiring.R_sh'][0].endswith('site.yaml')
     # Every leaf has provenance: a value copied from band_default is credited to
@@ -427,7 +434,7 @@ def check_a_layered_site_file_resolves_over_the_default():
     (d / 'own.yaml').write_text('inherit: site.yaml\nbands:\n  4: {att_uc: 12, att_dc: 0, band_delay_us: 6.5}\n'
                                 '  5: {att_uc: 14, att_dc: 2}\n')
     resolved = load(d / 'own.yaml')
-    assert resolved.values['bands'][4]['band_delay_us'] == 6.5
+    assert resolved.values['bands']['4']['band_delay_us'] == 6.5
     assert resolved.provenance['bands.4.band_delay_us'][0].endswith('own.yaml')
     assert resolved.provenance['bands.5.band_delay_us'] == resolved.provenance['band_default.band_delay_us']
     # A layering fault is cryodaq's to refuse, unchanged by the schema.
@@ -459,8 +466,8 @@ def check_a_record_s_measured_keys_lay_over_a_file_with_a_digit_string_band_key(
     measured = plain.with_measured({'bands.4.band_delay_us': 2.448}, operation='estimate_phase_delay')
     config.write_record(measured, record, history=False)
     layered = load(d / 'site.yaml', measured_from=record)
-    assert list(layered.values['bands']) == [4], f"the bands came out {list(layered.values['bands'])}"
-    assert layered.values['bands'][4]['band_delay_us'] == 2.448 and layered.hash == measured.hash
+    assert list(layered.values['bands']) == ['4'], f"the bands came out {list(layered.values['bands'])}"
+    assert layered.values['bands']['4']['band_delay_us'] == 2.448 and layered.hash == measured.hash
     assert layered.provenance['bands.4.band_delay_us'] == (str(record.resolve()), 0)
     assert all(layered.provenance[k] == w for k, w in plain.provenance.items() if k != 'bands.4.band_delay_us'), \
         'an unmeasured key lost its file provenance'
@@ -547,9 +554,10 @@ def check_a_record_read_back_through_json_gives_the_same_properties():
     original = load_mapping(m)
     # The file and the server record are both written with sort_keys=True.
     travelled = Resolved.from_dict(json.loads(json.dumps(original.to_dict(), sort_keys=True)))
-    assert list(travelled.values['bands']) == ['4'], 'JSON did not stringify the band key; the case is moot'
+    # Keys are text through and through; the order JSON sorted them in stays.
+    assert list(travelled.values['bands']) == ['4'], 'the band key did not come back as text'
     assert list(travelled.values['wiring']['pic_to_bias_group']) == ['0', '10', '11', '2'], \
-        'the record did not come back string-sorted; the case is moot'
+        'the record did not come back text-sorted; the case is moot'
     adopted = adopt(travelled)
     assert adopted.hash == original.hash
     a, b = SmurfConfigPropertiesMixin(), SmurfConfigPropertiesMixin()
@@ -557,7 +565,7 @@ def check_a_record_read_back_through_json_gives_the_same_properties():
     b.copy_config_to_properties(adopted)
     differ = [n for n in COMPARED if hasattr(a, n) and not same(getattr(a, n), getattr(b, n))]
     assert not differ, f"properties differ after a JSON round trip: {differ}"
-    assert list(adopted.values['bands']) == [4] and isinstance(list(adopted.values['bands'])[0], int)
+    assert list(adopted.values['bands']) == ['4']
 
 
 def check_a_refused_reattach_closes_the_session_it_opened():
@@ -611,7 +619,7 @@ def check_a_refused_reattach_closes_the_session_it_opened():
         assert S.config is None, f"{label}: a refusal left a configuration behind"
 
     # And the happy path does not close what it is about to use, and the
-    # adopted configuration is in the shape load() gives (int band keys).
+    # adopted configuration is in the shape load() gives (text band keys).
     travelled = cryodaq.Resolved.from_dict(json.loads(json.dumps(good.to_dict(), sort_keys=True)))
     S = SmurfControl.__new__(SmurfControl)
     S._session = _Session(travelled)
@@ -619,7 +627,7 @@ def check_a_refused_reattach_closes_the_session_it_opened():
     SmurfConfigPropertiesMixin.__init__(S)
     S._reattach()
     assert S._session.closed == 0 and S.config is not None, 'a successful reattach closed its session'
-    assert list(S.config.values['bands']) == [4] and S.status_dir == good.values['paths']['status']
+    assert list(S.config.values['bands']) == ['4'] and S.status_dir == good.values['paths']['status']
 
 
 def check_the_application_setup_runs_the_readout_s_with_its_two_steps_then_records():

@@ -13,6 +13,7 @@ it needs rogue: the session is stood in by a dictionary that records what was
 written and answers what was read.
 """
 import argparse
+import json
 import logging
 import pathlib
 import sys
@@ -47,7 +48,7 @@ def resolved(**changes):
         'flux_ramp': {'num_flux_ramp_counter_bits': 32},
         'timing': {'timing_reference': None},
         'tune': {'fraction_full_scale': 0.495, 'reset_rate_khz': 4.0},
-        'bands': {BAND: dict(BAND_BLOCK)},
+        'bands': {str(BAND): dict(BAND_BLOCK)},                 # a band's key is its number as text
     }
     for key, value in changes.items():
         section, _, leaf = key.partition('.')
@@ -234,7 +235,7 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     assert feedback_limit_register(5000.0, 614.4, 512) == 0x8000, 'a limit above half the subband bandwidth clamps there'
 
     named = resolved()
-    named.values['bands'][BAND]['iq_swap_out'] = 1
+    named.values['bands'][str(BAND)]['iq_swap_out'] = 1
     sess = Session(values=GEOMETRY)
     cryodaq.setup(sess, named)
     assert sess.written(f'band[{BAND}].dsp.iq_swap_out') == [1] and sess.written(f'band[{BAND}].dsp.iq_swap_in') == []
@@ -245,7 +246,18 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     cfg = resolved()
     assert cryodaq.setup(sess, cfg, bands={BAND: {'band_delay_us': 8.8}}) is cfg
     assert sess.written(f'band[{BAND}].delay_us') == [8.8]
-    assert sess.records[0][0] is cfg and sess.records[0][0].values['bands'][BAND]['band_delay_us'] == 2.4
+    assert sess.records[0][0] is cfg and sess.records[0][0].values['bands'][str(BAND)]['band_delay_us'] == 2.4
+
+    # A resolution read back from a record -- through JSON -- sets the system
+    # up as the file's did: the same writes, the attenuators the band number
+    # selects among them.
+    plain = resolved().to_dict()
+    del plain['hash']                                      # the stand-in's is not a hash of its values
+    restored = config.Resolved.from_dict(json.loads(json.dumps(plain, sort_keys=True)))
+    sess = Session(values=GEOMETRY)
+    assert cryodaq.setup(sess, restored) is restored
+    assert sess.writes == ok_setup(Session(values=GEOMETRY)).writes, 'a restored resolution set up differently'
+    assert any(name.startswith('bay[') for name, _ in sess.writes), 'no attenuator was written; the case is moot'
 
     # No band configured: refused before anything is touched.
     empty = Session(values=GEOMETRY)
@@ -253,6 +265,17 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     none.values['bands'] = {}
     e = refused(cryodaq.setup, empty, none)
     assert e.refused and empty.cleared == 0 and empty.writes == [], 'a configuration with no band was acted on'
+
+    # A band keyed otherwise than by its number as text -- '04' would list band
+    # 4 and then read none of its values -- is refused by name, before anything
+    # is touched.
+    for key in ('04', 'four', ' 4'):
+        sess = Session(values=GEOMETRY)
+        cfg = resolved()
+        cfg.values['bands'][key] = cfg.values['bands'].pop(str(BAND))
+        e = refused(cryodaq.setup, sess, cfg)
+        assert e.refused and f'bands.{key}' in str(e), (key, str(e))
+        assert sess.cleared == 0 and sess.writes == [] and sess.calls == [], f'{key!r} was acted on'
 
 
 def check_hardware_the_platform_does_not_declare_is_not_written():
@@ -360,6 +383,7 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     sess = Session(values={**GEOMETRY, 'carrier.slot_number': 3, 'timing.rx_link_up': 1})
     cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'}))
     assert timing.mode(sess) == 'backplane'
+
     bad = Session(values=GEOMETRY)
     e = refused(cryodaq.setup, bad, resolved(**{'timing.timing_reference': 'gps'}))
     assert e.refused and bad.cleared == 0 and bad.writes == [], 'an unknown timing reference was acted on'
@@ -416,12 +440,14 @@ def check_every_key_setup_reads_is_a_documented_core_key():
     recording = Recording(cfg.values, cfg.provenance, cfg.hash, cfg.layers)
     cryodaq.setup(Session(values=GEOMETRY), recording)
     documented = set(CONFIGURATION_KEYS)
+    # A per-band key is read as bands.<band>.<key>, listed once as bands.<n>.<key>.
+    looked_up = {'bands.<n>.<key>' if key.startswith(f'bands.{BAND}.') else key for key in looked_up}
     for key in looked_up:
         assert key in documented, f'setup() reads {key!r}, which CONFIGURATION_KEYS does not list'
-    # The per-band and attenuator sections are read as mappings, not through get().
+    # The attenuator table is read as a mapping, not through get().
     assert cfg.values['bands'] and cfg.values['attenuator']
-    assert 'bands.<n>.<key>' in documented and 'attenuator.att<k>' in documented
-    assert documented - looked_up == {'bands.<n>.<key>', 'attenuator.att<k>'}, \
+    assert 'bands.<n>.<key>' in looked_up and 'attenuator.att<k>' in documented
+    assert documented - looked_up == {'attenuator.att<k>'}, \
         f'CONFIGURATION_KEYS lists keys setup() does not read: {documented - looked_up}'
     assert all(key in BAND_REGISTERS_KEYS for key in BAND_BLOCK if key in BAND_REGISTERS_KEYS)
 

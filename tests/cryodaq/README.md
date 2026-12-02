@@ -295,10 +295,12 @@ not made to load its layers again when it reports itself configured unless force
 fails -- or a timeout waiting on it -- ends the setup with no record; a per-band value is written only
 where the configuration names one (the I/Q swaps are the firmware's), the feedback limit in the
 register's units (225 kHz is `0x1800` on 512 subbands of 2.4 MHz), and a value a caller supplies in
-place of the configuration's is what is written while the record stays the configuration's; hardware
-the platform map does not declare is not written (the RFSoC has no attenuators); the flux ramp takes
-the values the module's formulas give, `RampMaxCnt` 76799 for 4 kHz among them, selects a timing rate
-only when the timing system triggers the ramp, and refuses an unreachable amplitude with the ramp off;
+place of the configuration's is what is written while the record stays the configuration's, and a
+resolution read back from a record (JSON, which has no integer keys) sets up exactly as the file's did;
+hardware the platform map does not declare is not written (the RFSoC has no attenuators); the flux
+ramp takes the values the module's formulas give, `RampMaxCnt` 76799 for 4 kHz among them, selects a
+timing rate only when the timing system triggers the ramp, and refuses an unreachable amplitude with
+the ramp off;
 a timing mode selected is the mode read back on both the AMC carrier (clock chips written) and the
 RFSoC (none), slot 2 cannot take backplane timing, and an unknown mode is refused; the application's
 steps run after every readout write and before the record, and one that raises leaves no record.
