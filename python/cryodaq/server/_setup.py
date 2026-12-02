@@ -213,8 +213,25 @@ class Setup(pyrogue.Process):
                 raise StepError(f"{name}: {e}") from e
             self.incrementSteps()
 
+    def _startProcess(self) -> None:
+        """What a client's ``Start`` runs: the in-progress flag up, then rogue's worker thread.
+
+        rogue raises ``Running`` in the worker thread, after ``Start`` has
+        returned, and `_configure` raises the procedure's own flag later
+        still. A client that starts the procedure and reads the flag at once
+        can therefore see it down and take the previous run's verdict for this
+        one's. The flag is raised here instead, inside the ``Start`` request,
+        so it is up by the time the request is answered and drops only when
+        `_configure` ends. A ``Start`` on a procedure already running changes
+        nothing, as in rogue; the running one drops the flag when it ends.
+        """
+        with self._lock:
+            if self.Running.value() is False:
+                self.status.ConfiguringInProgress.set(True)
+        super()._startProcess()
+
     def _run(self) -> None:
-        """What a client's ``Start`` runs: rogue's runner, with `_configure` as its body.
+        """What the worker thread runs: rogue's runner, with `_configure` as its body.
 
         rogue's own runner would run ``_process`` inside the update group and
         drop ``Running`` as soon as it returned; a client that waits on

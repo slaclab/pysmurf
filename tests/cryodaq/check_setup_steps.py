@@ -34,6 +34,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 import types
 
 sys.path.insert(0, os.path.join(
@@ -53,7 +54,8 @@ def setup_module():
 
     The base module imports pyrogue to subclass its Process; the steps do not
     use it. Where rogue is not installed a stand-in module with the names the
-    class statements need is put in its place, and the modules are loaded by
+    class statements need -- and rogue's ``Start``, for the check that orders
+    the in-progress flag before it -- is put in its place, and the modules are loaded by
     file so that the server package's own import of the rest of rogue is not
     triggered. Each platform's procedure lives in its `support` module beside its
     map; those are loaded the same way, and the base module gets them as
@@ -69,6 +71,16 @@ def setup_module():
         class Process:
             def __init__(self, *a, **k):
                 pass
+
+            def _startProcess(self):
+                # As rogue's: under its lock, a worker thread unless one is running.
+                with self._lock:
+                    if self.Running.value() is False:
+                        self._runEn = True
+                        self._thread = threading.Thread(target=self._run)
+                        self._thread.start()
+                    else:
+                        self._log.warning('Process already running!')
 
         def yamlToData(stream='', fName=None):
             # Enough of rogue's reader for the top-level keys the check reads.
@@ -849,6 +861,35 @@ def check_the_procedure_stays_in_progress_until_the_update_pass_is_over():
     assert messages[-1] == 'Error: the wait for the update pass failed: stood-in barrier failed', messages
     assert setup.status.SystemConfigured.values == [False, True, False], setup.status.SystemConfigured.values
     assert setup.status.ConfiguringInProgress.values == [True, False], setup.status.ConfiguringInProgress.values
+
+
+def check_start_raises_the_in_progress_flag_before_it_returns():
+    """``Start`` raises the in-progress flag in the request itself, before the worker thread exists.
+
+    rogue raises ``Running`` in the worker thread, after ``Start`` has
+    returned, so a client that starts the procedure and polls the flag at once
+    could read it down and take the previous run's verdict for this one's. The
+    flag is up when the request is answered and still up when the worker
+    starts; a ``Start`` on a procedure already running touches nothing.
+    """
+    _setup, root = tree('amc', aligned_lanes({}))
+    setup = attach(procedure(_setup, 'amc'), root)
+    status = setup.status
+    # rogue's own process state, stood in for: the lock Start takes and the log it warns to.
+    setup._lock = threading.Lock()
+    setup._log = logging.getLogger('check_setup_steps')
+    seen, started = [], threading.Event()
+    setup._run = lambda: (seen.append(status.ConfiguringInProgress.value()), started.set())
+    setup._startProcess()
+    assert status.ConfiguringInProgress.values == [True], 'Start returned with the flag down'
+    assert started.wait(5), 'the worker thread did not start'
+    setup._thread.join(5)
+    assert seen == [True], 'the worker found the flag down'
+    # A Start while the procedure runs: rogue declines to start another, and the flag is not touched.
+    setup.Running.set(True)
+    del status.ConfiguringInProgress.values[:]
+    setup._startProcess()
+    assert status.ConfiguringInProgress.values == [], 'a Start on a running procedure touched the flag'
 
 
 def check_a_failing_step_ends_the_procedure_unconfigured():

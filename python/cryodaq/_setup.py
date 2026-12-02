@@ -217,7 +217,9 @@ def _run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, po
     """
     log = sess.log
     started = time.time()
-    # Start returns at once; the wait watches the server's flag.
+    # Start returns at once, with the server's in-progress flag already up --
+    # the procedure raises it inside the Start request, not in its worker
+    # thread -- so the wait that follows is on this run, not the last one's verdict.
     sess.call('ops.setup.start')
     try:
         _wait_not_configuring(sess, timeout, poll)
