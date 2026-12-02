@@ -82,6 +82,20 @@ def check_a_value_the_register_cannot_hold_is_refused_not_rounded():
     assert 'band[0].feedback.limit' in str(refused(coerce, 'UInt16', 1234.5, name='band[0].feedback.limit'))
     assert 'boolean' in str(refused(coerce, 'Bool', 2))
     assert 'number' in str(refused(coerce, 'Float64', [1.0]))
+    # An integer a float holds only rounded: 53 bits are exact, one more is not.
+    assert coerce('Float64', 2 ** 53) == float(2 ** 53)
+    assert 'exactly' in str(refused(coerce, 'Float64', 2 ** 53 + 1))
+    assert 'exactly' in str(refused(coerce, 'Float32', 10 ** 400)), 'an integer beyond a float was taken'
+    # A 32-bit register holds 24 bits of mantissa: 2**24 exactly, one more not;
+    # a Python float is 64 bits, so 0.1 is not a value it holds either, while
+    # the nearest 32-bit value, spelled out, is.
+    assert coerce('Float32', 2 ** 24) == float(2 ** 24)
+    assert 'exactly' in str(refused(coerce, 'Float32', 2 ** 24 + 1))
+    assert coerce('Float32', 0.5) == 0.5 and coerce('Float32', float('inf')) == float('inf')
+    assert 'exactly' in str(refused(coerce, 'Float32', 0.1)), 'a 64-bit float was taken for a 32-bit register'
+    assert coerce('Float32', 0.100000001490116119384765625) == 0.100000001490116119384765625
+    assert 'exactly' in str(refused(coerce, 'Float32', 1e39)), 'a value beyond a 32-bit float was taken'
+    assert coerce('Float64', 0.1) == 0.1 and coerce('Float64', 2 ** 24 + 1) == float(2 ** 24 + 1)
 
 
 def check_what_the_rules_do_not_know_passes_as_given():
@@ -126,6 +140,10 @@ def check_an_array_arrives_as_the_registers_dtype_or_is_refused():
     assert coerce('uint32(64,)', 2.0, index=3) == 2
     assert coerce('float64(8,)', 2, index=1) == 2.0 and type(coerce('float64(8,)', 2, index=1)) is float
     refused(coerce, 'uint32(64,)', 2.5, index=3)
+    # An element of a 32-bit float array is held to the element's width, as the whole array is.
+    assert coerce('float32(8,)', 0.5, index=1) == 0.5
+    refused(coerce, 'float32(8,)', 2 ** 24 + 1, index=1)
+    refused(coerce, 'float32(8,)', [0.1] * 8)
 
 
 # --------------------------------------------------------------------------
@@ -152,6 +170,8 @@ if pr is not None:
             # Server-side values as the processor declares them (ChannelMapper.Mask is a list).
             self.add(pr.LocalVariable(name='mask', value=[0] * 16, mode='RW'))
             self.add(pr.LocalVariable(name='delay', value=0.0, typeStr='Float64', mode='RW'))
+            self.add(pr.RemoteVariable(name='thr', offset=0x80c, bitSize=32, base=pr.Float, mode='RW',
+                                       verify=False))
 
     class Root(pr.Root):
         def __init__(self, port):
@@ -197,6 +217,7 @@ def check_with_rogue_the_converted_values_land_in_real_registers():
                 assert written(r.lim, value) == expected, (value, r.lim.get())
             assert written(r.flag, 1) is True and written(r.flag, np.bool_(False)) is False
             assert written(r.delay, 3) == 3.0 and written(r.delay, np.float32(2.5)) == 2.5
+            assert r.thr.typeStr == 'Float32' and written(r.thr, 0.5) == 0.5
             # Arrays as lists, default-dtype arrays and the dtype itself; a list register from an array.
             for value in ([3] * 64, np.full(64, 4), np.full(64, 5, np.uint8)):
                 assert list(written(r.amp, value)) == [int(value[0])] * 64
@@ -214,6 +235,15 @@ def check_with_rogue_the_converted_values_land_in_real_registers():
             refused(written, r.lim, 12.5)
             assert r.lim.get() == before
             refused(written, r.amp, [-1] * 64)
+            before = r.delay.get()
+            refused(written, r.delay, 2 ** 53 + 1)
+            assert r.delay.get() == before
+            # rogue rounds a 32-bit float raw, so the width check is seen to be needed.
+            r.thr.set(float(2 ** 24 + 1))
+            assert r.thr.get() == 2 ** 24, 'rogue held 2**24 + 1 in a Float32: is the width check still needed?'
+            before = r.thr.get()
+            refused(written, r.thr, 2 ** 24 + 1)
+            assert r.thr.get() == before
             # A label goes through setDisp, the session's other path; an integer through set.
             r.mode.setDisp('Auto')
             assert r.mode.getDisp() == 'Auto' and written(r.mode, 1) == 1

@@ -309,7 +309,7 @@ steps run after every readout write and before the record, and one that raises l
 
 This script checks the one rule a write through the session keeps: a value the register can hold is
 written whatever Python or NumPy type it arrives in, and one it cannot hold exactly is refused rather
-than rounded or wrapped. rogue writes a register only from its own Python type (an integer register
+than rounded or wrapped (an integer past 53 bits to a float register included). rogue writes a register only from its own Python type (an integer register
 refuses a float, even a whole one, and a NumPy integer; an array register an array of another dtype; a
 list-valued server variable an array), and the session converts from the register's declared type --
 the one thing a client can see of a register over the link. The conversion rules run without NumPy or
