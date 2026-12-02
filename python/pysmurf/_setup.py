@@ -50,7 +50,9 @@ def setup(sess: Any, resolved: config.Resolved, *, detectors_off: Callable[[], N
     run after it and before the record: the detector biases zeroed, then the
     cryostat card's amplifiers biased to their defaults where a card is present.
     The record carries the server's pysmurf version and the configuration file
-    it started from.
+    it started from. Server and client are one release: the server's procedure
+    is part of the setup, and a server from another release may do it
+    differently; a version that is not the client's is logged at connection.
 
     Parameters
     ----------
