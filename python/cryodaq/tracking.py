@@ -11,9 +11,12 @@
 #    of the flux-ramp response, so the ramp -- the sawtooth that modulates
 #    every SQUID -- the LMS demodulation and the loop are one modality, and a
 #    readout that does not track has no use for any of it. What it owns is
-#    here: the ramp set from a reset rate and an amplitude, the loop's
-#    per-band registers, and both from a resolved configuration
-#    (`apply_config`, which an application's setup runs after the readout's).
+#    here: the ramp's trigger source -- the internal counter or the timing
+#    system, chosen from the timing mode in force (cryodaq.timing) -- and with
+#    it the rate the timing system triggers at, the ramp set from a reset rate
+#    and an amplitude, the loop's per-band registers, and all of it from a
+#    resolved configuration (`apply_config`, which an application's setup runs
+#    after the readout's).
 #    The registers are the platform's; this computes the values they take and
 #    writes them, over a session, in the order the firmware wants them.
 #-----------------------------------------------------------------------------
@@ -31,9 +34,17 @@ from typing import Any, Mapping, Optional
 from cryodaq import config, timing
 from cryodaq._session import LOG_INFO, LOG_USER
 
-__all__ = ['apply_config', 'feedback_limit_register', 'set_flux_ramp', 'TIMING_RAMP_RATES_KHZ', 'HIGH_CYCLE',
-           'LOW_CYCLE', 'PULSE_WIDTH', 'DEBOUNCE_WIDTH']
+__all__ = ['apply_config', 'feedback_limit_register', 'set_flux_ramp', 'set_trigger_source', 'trigger_source',
+           'trigger_source_for', 'RAMP_INTERNAL', 'RAMP_TIMING', 'RAMP_EXTERNAL', 'RAMP_SOURCES', 'TIMING_TRIGGERED',
+           'TIMING_RAMP_RATES_KHZ', 'HIGH_CYCLE', 'LOW_CYCLE', 'PULSE_WIDTH', 'DEBOUNCE_WIDTH']
 
+# The flux ramp's trigger source: the internal counter; the timing system,
+# which triggers it under the timing modes that receive external timing; or a
+# trigger on the RTM's external input, which nothing here chooses but a caller
+# may ask for.
+RAMP_INTERNAL, RAMP_TIMING, RAMP_EXTERNAL = 0, 1, 2
+RAMP_SOURCES = (RAMP_INTERNAL, RAMP_TIMING, RAMP_EXTERNAL)
+TIMING_TRIGGERED = ('backplane', 'fiber')
 # The reset rates the timing system can trigger, in the order of its rate selector.
 TIMING_RAMP_RATES_KHZ = (15, 12, 10, 8, 6, 5, 4, 3, 2, 1)
 
@@ -63,15 +74,16 @@ def apply_config(sess: Any, resolved: config.Resolved,
     """Apply a resolved configuration's share of the tracking modality: the loop's registers and the flux ramp.
 
     Run after the readout's setup (``cryodaq.setup``) -- after the timing
-    reference in particular, since the ramp rate the timing system triggers
-    is programmed from the reference in force -- and before the record, as
+    reference in particular, since the ramp's trigger source and the rate the
+    timing system triggers are set from the reference in force -- and before the record, as
     :func:`pysmurf.setup` runs it. For every band in ``bands.<n>``: the
     loop's registers from ``lms_gain``, ``trigger_reset_delay``,
     ``feedback_enable``, ``feedback_gain``, ``feedback_limit_khz`` (converted
     by `feedback_limit_register`) and ``feedback_polarity``, then the feedback
     off on every channel. Then the flux ramp from ``tune.reset_rate_khz``,
     ``tune.fraction_full_scale`` and ``flux_ramp.num_flux_ramp_counter_bits``
-    (`set_flux_ramp`, which turns the ramp off while it writes).
+    (`set_flux_ramp`, which turns the ramp off while it writes and triggers it
+    from the timing mode in force).
 
     Parameters
     ----------
@@ -116,12 +128,14 @@ def apply_config(sess: Any, resolved: config.Resolved,
 
 
 def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, *,
-                  counter_bits: int, df_range: float = 0.1, band: Optional[int] = None) -> None:
-    """Set the flux ramp sawtooth's rate and amplitude.
+                  counter_bits: int, df_range: float = 0.1, band: Optional[int] = None,
+                  trigger_source: Optional[int] = None) -> None:
+    """Set the flux ramp sawtooth's rate and amplitude, and its trigger source.
 
     The reset rate must divide the DSP clock: a rate that does not is
-    replaced by the closest one that does. With the timing system triggering
-    the ramp (``flux_ramp.start_mode`` reads 1) only the rates in
+    replaced by the closest one that does. The ramp is triggered from the
+    timing mode in force (as `set_trigger_source` chooses it) unless a source
+    is given; with the timing system triggering it only the rates in
     `TIMING_RAMP_RATES_KHZ` can be selected, and one outside them leaves the
     selector unchanged, saying so.
 
@@ -142,16 +156,27 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
     band : int, optional
         The band whose digitizer rate sets the DSP clock; every band shares
         it, so by default the first band this tree has.
+    trigger_source : int, optional
+        One of `RAMP_SOURCES` to trigger the ramp from, for a caller that
+        chooses the source itself -- or keeps the one held, by passing
+        `trigger_source` of the session. By default the one the timing mode
+        in force calls for.
 
     Raises
     ------
     ValueError
-        If the achievable amplitude is too far from the one asked for, or the
-        RTM clock the rate implies is below the 2 MHz its SPI link needs.
+        If the trigger source is not one of `RAMP_SOURCES`, the achievable
+        amplitude is too far from the one asked for, or the RTM clock the
+        rate implies is below the 2 MHz its SPI link needs.
     """
+    if trigger_source is not None and trigger_source not in RAMP_SOURCES:
+        raise ValueError(f"flux ramp trigger source {trigger_source!r} is not one of {list(RAMP_SOURCES)}")
     log = sess.log
-    # Off while the parameters change.
+    # Off while the parameters change, and triggered from the source asked
+    # for, by default the timing mode in force.
     sess.set('flux_ramp.enable', 0)
+    source = trigger_source_for(timing.mode(sess)) if trigger_source is None else int(trigger_source)
+    sess.set('flux_ramp.start_mode', source)
 
     if band is None:
         band = sess.indices('band')[0]
@@ -191,7 +216,7 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
     sess.set('flux_ramp.enable_trigger', 1)
     # The timing system, when it triggers the ramp, overrides the internal
     # counter: the rate is then one of the few it has programmed.
-    if sess.get('flux_ramp.start_mode') == timing.RAMP_TIMING:
+    if source == RAMP_TIMING:
         selector = timing_rate_selector(reset_rate_khz)
         if selector is None:
             log.log(LOG_USER, "Reset rate %s kHz is not one the timing system can trigger (%s kHz); "
@@ -199,6 +224,49 @@ def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, 
                     ', '.join(str(r) for r in TIMING_RAMP_RATES_KHZ))
         else:
             sess.set('timing.evr_channel[0].rate_select', selector)
+
+
+def trigger_source_for(mode: Optional[str]) -> int:
+    """The flux ramp's trigger source under a timing mode.
+
+    The timing system (`RAMP_TIMING`) under the modes that receive external
+    timing, `TIMING_TRIGGERED`; the internal counter (`RAMP_INTERNAL`) under
+    ``ext_ref``, or when the registers describe no known mode (None).
+    """
+    return RAMP_TIMING if mode in TIMING_TRIGGERED else RAMP_INTERNAL
+
+
+def trigger_source(sess: Any) -> int:
+    """The flux ramp's trigger source as its register holds it, `RAMP_INTERNAL` or `RAMP_TIMING`."""
+    return int(sess.get('flux_ramp.start_mode'))
+
+
+def set_trigger_source(sess: Any) -> int:
+    """Trigger the flux ramp from the timing mode in force, and return the source chosen.
+
+    The source the mode calls for (`trigger_source_for` of
+    :func:`cryodaq.timing.mode`) is written only if it differs from the one
+    held, with the ramp turned off first so that it is not triggered from a
+    source mid-change; whoever runs the ramp turns it on again. `set_flux_ramp`
+    sets the source itself, so this is for a caller that changes the timing
+    mode of a system whose ramp is already set up. The rate the timing system
+    triggers at is `set_flux_ramp`'s to program.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+
+    Returns
+    -------
+    int
+        `RAMP_INTERNAL` or `RAMP_TIMING`.
+    """
+    source = trigger_source_for(timing.mode(sess))
+    if trigger_source(sess) != source:
+        sess.set('flux_ramp.enable', 0)
+        sess.set('flux_ramp.start_mode', source)
+    return source
 
 
 def timing_rate_selector(reset_rate_khz: float) -> Optional[int]:

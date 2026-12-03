@@ -327,9 +327,9 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
 
     # To take science data, each slot receives timing from the backplane or
     # the rear module's fibre; the front-panel external reference also serves.
-    # Selected before the tracking modality applies its configuration, so that
-    # the ramp the timing system triggers is programmed from the reference in
-    # force.
+    # Selected before the tracking modality applies its configuration, which
+    # sets the ramp's trigger source and the rate the timing system triggers
+    # from the reference in force.
     if reference is not None:
         log.log(LOG_USER, "Configuring the system to take timing from %s", reference)
         timing.select(sess, reference)

@@ -786,6 +786,8 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
     reached = []
     stand_ins = {
         (cryodaq.tracking, 'set_flux_ramp'): lambda sess, *a, **k: reached.append(('set_flux_ramp', sess)),
+        (cryodaq.tracking, 'set_trigger_source'): lambda sess: reached.append(('set_trigger_source', sess)) or 1,
+        (cryodaq.tracking, 'trigger_source'): lambda sess: reached.append(('trigger_source', sess)) or 1,
         (cryodaq.timing, 'mode'): lambda sess: reached.append(('mode', sess)) or 'fiber',
         (cryodaq.timing, 'select'): lambda sess, mode: reached.append(('select', sess)),
         (pysmurf.bias, 'detectors_off'): lambda sess, resolved: reached.append(('detectors_off', sess)),
@@ -815,7 +817,8 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         assert reached == [], f'an offline client reached the toolkit: {reached}'
         S = client(False)
         assert run(S) == 'fiber'
-        assert [name for name, _ in reached] == ['detectors_off', 'set_flux_ramp', 'select', 'mode'], reached
+        assert [name for name, _ in reached] == ['detectors_off', 'trigger_source', 'set_flux_ramp', 'select',
+                                                 'set_trigger_source', 'mode', 'trigger_source'], reached
         assert all(sess is S._session for _, sess in reached), 'a forwarder passed something other than the session'
     finally:
         for (mod, name), fn in saved.items():

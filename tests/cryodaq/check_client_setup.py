@@ -341,17 +341,45 @@ def check_the_flux_ramp_takes_the_values_the_formulas_give():
     assert sess.written('flux_ramp.fast_slow_rst_value') == [int(2 ** 32 * (1 - achieved) / 2)]
     assert abs(achieved - 0.495) < 1e-5
     assert sess.written('flux_ramp.enable_trigger') == [1]
+    # A tree in no known timing mode triggers its ramp internally, and selects no timing rate.
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_INTERNAL]
     assert sess.written('timing.evr_channel[0].rate_select') == [], 'internal triggering selects no timing rate'
 
-    # With no band named, the digitizer rate of the first band the tree has.
+    # With no band named, the digitizer rate of the first band the tree has
+    # (after the timing mode, read for the trigger source).
     sess = Session(values=GEOMETRY)
     tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32)
-    assert sess.reads[0] == f'band[{BAND}].digitizer_rate_mhz', sess.reads[:2]
+    band_reads = [n for n in sess.reads if n.startswith('band[')]
+    assert band_reads[0] == f'band[{BAND}].digitizer_rate_mhz', band_reads[:2]
 
-    # Triggered by the timing system, the rate is one of its selector's.
-    sess = Session(values={**GEOMETRY, 'flux_ramp.start_mode': 1})
+    # Under a timing mode that receives external timing the timing system
+    # triggers the ramp, and the rate is one of its selector's.
+    sess = Session(values={**GEOMETRY, 'carrier.slot_number': 3, 'timing.rx_link_up': 1})
+    timing.select(sess, 'fiber')
     tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND)
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_TIMING]
     assert sess.written('timing.evr_channel[0].rate_select') == [tracking.TIMING_RAMP_RATES_KHZ.index(4)]
+
+    # A source given is written as given, the timing mode not read: so the
+    # external trigger, which nothing derives, and the source held -- the
+    # legacy flux_ramp_setup passes it, leaving the source alone as it always
+    # did. One outside the register's three is refused before anything is written.
+    sess = Session(values=GEOMETRY)
+    tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND, trigger_source=tracking.RAMP_EXTERNAL)
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_EXTERNAL]
+    assert not any(n.startswith('crossbar.') for n in sess.reads), 'a source given, the timing mode was still read'
+    assert sess.written('timing.evr_channel[0].rate_select') == [], 'an externally triggered ramp has no timing rate'
+    sess = Session(values={**GEOMETRY, 'flux_ramp.start_mode': tracking.RAMP_TIMING})
+    tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND, trigger_source=tracking.trigger_source(sess))
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_TIMING]
+    assert sess.written('timing.evr_channel[0].rate_select') == [tracking.TIMING_RAMP_RATES_KHZ.index(4)]
+    sess = Session(values=GEOMETRY)
+    try:
+        tracking.set_flux_ramp(sess, 4.0, 0.495, counter_bits=32, band=BAND, trigger_source=3)
+    except ValueError:
+        assert sess.writes == [], f'a bad source was refused after writing: {sess.writes}'
+    else:
+        raise AssertionError('a trigger source the register cannot hold was accepted')
 
     # An amplitude too far from the one asked for is refused with the ramp off.
     sess = Session(values=GEOMETRY)
@@ -372,10 +400,11 @@ def check_the_flux_ramp_takes_the_values_the_formulas_give():
 
 
 def check_a_timing_mode_selected_is_the_mode_read_back():
-    # select() writes the crossbar, the clock chips, the triggers and the
-    # ramp's trigger source; mode() reads the same registers back and names
-    # the mode. On a platform without clock chips the mode is the crossbar's
-    # and the triggers' alone.
+    # select() writes the crossbar, the clock chips and the triggers; mode()
+    # reads the same registers back and names the mode. On a platform without
+    # clock chips the mode is the crossbar's and the triggers' alone. Neither
+    # touches the flux ramp: a readout without one selects and reads its
+    # timing mode through them all the same.
     for platform_name in ('umux-amc', 'umux-rfsoc'):
         sess = Session(platform_name, values={'carrier.slot_number': 3, 'timing.rx_link_up': 1})
         assert timing.mode(sess) is None, 'a tree of zeros is in no known mode'
@@ -384,6 +413,8 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
             assert timing.mode(sess) == wanted, f'{platform_name}: selected {wanted}, read {timing.mode(sess)}'
         clocks = [n for n, _ in sess.writes if 'clock_input' in n]
         assert bool(clocks) == (platform_name == 'umux-amc'), f'{platform_name}: clock chips written: {clocks}'
+        ramp = [n for n in sess.reads + [n for n, _ in sess.writes] if n.startswith('flux_ramp.')]
+        assert ramp == [], f'{platform_name}: the timing module reached the flux ramp: {ramp}'
 
     # Already in the mode asked for: nothing written.
     sess = Session(values={'carrier.slot_number': 3, 'timing.rx_link_up': 1})
@@ -411,19 +442,23 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     with_tracking(sess, resolved(**{'timing.timing_reference': 'backplane'}))
     assert timing.mode(sess) == 'backplane'
 
-    # The timing selection turns the ramp off before it changes the ramp's
-    # trigger source, and runs before the modality sets the ramp up, so
-    # that on a board that was triggering its ramp internally the rate the
-    # timing system triggers is programmed from the configured rate (4 kHz is
-    # selector 6); selected after, the selector kept its reset value.
+    # The timing selection runs before the modality sets the ramp up, which
+    # turns the ramp off, sets its trigger source from the mode now in force
+    # and programs the rate the timing system triggers from the configured
+    # rate (4 kHz is selector 6) -- so that on a board that was triggering its
+    # ramp internally both follow the reference; selected after, the source
+    # and the selector would have kept their reset values.
     names = [n for n, _ in sess.writes]
-    off, source, ramp, selector = (names.index('flux_ramp.enable'), names.index('flux_ramp.start_mode'),
-                                   names.index('flux_ramp.ramp_max_cnt'), names.index('timing.evr_channel[0].rate_select'))
-    assert off < source < ramp < selector, f'order: off {off}, source {source}, ramp {ramp}, selector {selector}'
+    crossbar, off, source, ramp, selector = (
+        names.index('crossbar.output[0].config'), names.index('flux_ramp.enable'), names.index('flux_ramp.start_mode'),
+        names.index('flux_ramp.ramp_max_cnt'), names.index('timing.evr_channel[0].rate_select'))
+    assert crossbar < off < source < ramp < selector, \
+        f'order: crossbar {crossbar}, off {off}, source {source}, ramp {ramp}, selector {selector}'
     assert sess.written('timing.evr_channel[0].rate_select') == [6], sess.written('timing.evr_channel[0].rate_select')
-    assert sess.written('flux_ramp.start_mode') == [timing.RAMP_TIMING]
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_TIMING]
     internal = Session(values={**GEOMETRY, 'carrier.slot_number': 3})
     with_tracking(internal, resolved())
+    assert internal.written('flux_ramp.start_mode') == [tracking.RAMP_INTERNAL], 'no reference: the ramp triggers itself'
     assert internal.written('timing.evr_channel[0].rate_select') == [], 'an internally triggered ramp has no timing rate'
     bad = Session(values=GEOMETRY)
     e = refused(cryodaq.setup, bad, resolved(**{'timing.timing_reference': 'gps'}))
@@ -435,6 +470,31 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     clocks = sorted({n for n, _ in one.writes if 'clock' in n})
     assert clocks == ['bay[1].clock.enable', 'bay[1].clock_input.enable', 'bay[1].clock_input.select'], clocks
     assert timing.mode(one) == 'ext_ref'
+
+
+def check_the_ramp_is_triggered_from_the_timing_mode_in_force():
+    # The source follows the mode: the timing system under the modes that
+    # receive external timing, the internal counter under ext_ref or no known
+    # mode. It is written only when it changes, with the ramp turned off first;
+    # a system already triggering from the right source is left running.
+    assert [tracking.trigger_source_for(m) for m in ('ext_ref', 'backplane', 'fiber', None)] == \
+        [tracking.RAMP_INTERNAL, tracking.RAMP_TIMING, tracking.RAMP_TIMING, tracking.RAMP_INTERNAL]
+    sess = Session(values={'carrier.slot_number': 3, 'timing.rx_link_up': 1})
+    assert tracking.set_trigger_source(sess) == tracking.RAMP_INTERNAL and sess.writes == [], \
+        f'a tree of zeros already triggers internally; written: {sess.writes}'
+    timing.select(sess, 'fiber')
+    before = len(sess.writes)
+    assert tracking.set_trigger_source(sess) == tracking.RAMP_TIMING
+    assert sess.writes[before:] == [('flux_ramp.enable', 0), ('flux_ramp.start_mode', tracking.RAMP_TIMING)], \
+        sess.writes[before:]
+    assert tracking.trigger_source(sess) == tracking.RAMP_TIMING
+    before = len(sess.writes)
+    tracking.set_trigger_source(sess)
+    assert sess.writes[before:] == [], f'the source was rewritten unchanged: {sess.writes[before:]}'
+    timing.select(sess, 'ext_ref')
+    assert tracking.set_trigger_source(sess) == tracking.RAMP_INTERNAL
+    assert sess.written('flux_ramp.start_mode') == [tracking.RAMP_TIMING, tracking.RAMP_INTERNAL]
+    assert sess.written('flux_ramp.enable') == [0, 0], 'the ramp is off while its source changes'
 
 
 def check_a_caller_that_records_itself_gets_no_record_written():
