@@ -8,24 +8,25 @@
 # Description:
 #    Setting a readout system up, from the client's side. The server owns the
 #    configuration procedure -- its register layers loaded, its converter links
-#    checked, the flux ramp's trigger routed, the RTM reset -- and this runs it
-#    and waits for it. What follows is the client's: the values this site sets
-#    differently from the layers' defaults, written per band; every tone off;
-#    the flux ramp set up; the data path enabled with its payload size and
-#    channel mask (nothing streams until a caller starts it); the timing
-#    reference selected; and the configuration
-#    recorded on the server, so a client that connects later starts from the
-#    same resolution.
+#    checked, the carrier's triggers routed -- and this runs it and waits for
+#    it. What follows is the client's: the values this site sets differently
+#    from the layers' defaults, written per band; every tone off; the timing
+#    reference selected; the data path enabled with its payload size and
+#    channel mask (nothing streams until a caller starts it); and the
+#    configuration recorded on the server, so a client that connects later
+#    starts from the same resolution.
 #
 #    The values come from a resolved configuration (cryodaq.config). The
-#    sections setup reads are the readout core's -- they describe the readout,
-#    not a detector -- and their layout is fixed here (CONFIGURATION_KEYS): an
-#    application's configuration carries them under these names, as it carries
-#    the core's directories under ``paths`` (cryodaq.Paths), and adds its own
-#    sections beside them. What an application brings to its default state as
-#    part of setting up -- detector biases, amplifier gates -- is its own
-#    setup's, which runs this without its record (record=False), then its own
-#    parts, and records once all of it has run.
+#    sections setup reads are the readout core's -- they describe a digitiser
+#    and its tones, not how a channel is tracked and not a detector -- and
+#    their layout is fixed here (CONFIGURATION_KEYS): an application's
+#    configuration carries them under these names, as it carries the core's
+#    directories under ``paths`` (cryodaq.Paths), and adds its own sections
+#    beside them. What is not every readout's is not here: the tracking
+#    modality applies its own (cryodaq.tracking.apply_config), and an
+#    application's setup runs this without its record (record=False), then the
+#    modality's, then its own -- detector biases, amplifier gates -- and
+#    records once all of it has run.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -35,16 +36,15 @@
 # copied, modified, propagated, or distributed except according to the terms
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
-import math
 import time
 from typing import Any, Mapping, Optional, Tuple
 
-from cryodaq import config, timing, tracking
+from cryodaq import config, timing
 from cryodaq._errors import SetupError
 from cryodaq._session import LOG_INFO, LOG_USER
 
 __all__ = ['setup', 'configure_server', 'CONFIGURATION_KEYS', 'BAND_REGISTERS',
-           'OPTIONAL_BAND_KEYS', 'feedback_limit_register', 'CONFIGURE_TIMEOUT_S', 'POLL_S']
+           'OPTIONAL_BAND_KEYS', 'CONFIGURE_TIMEOUT_S', 'POLL_S']
 
 #: How long the server's procedure is given, and how long a procedure already
 #: under way when setup starts is waited for.
@@ -56,29 +56,22 @@ POLL_S = 0.2
 #: sections of an application's configuration, fixed here so that every
 #: application lays them out the same way. ``bands.<n>`` holds one block per
 #: band to set up, with the keys of `BAND_REGISTERS` plus ``att_uc`` and
-#: ``att_dc``; the rest are single values.
+#: ``att_dc`` (a modality's per-band keys sit in the same block: the tracking
+#: modality's are named by ``cryodaq.tracking.apply_config``); the rest are
+#: single values.
 CONFIGURATION_KEYS: Mapping[str, str] = {
     'bands.<n>.<key>': 'per-band values, one block per band; the keys of BAND_REGISTERS, att_uc, att_dc',
     'attenuator.att<k>': 'the band (0..3 within a bay) attenuator k (1..4) is wired to; the same in both bays',
-    'tune.reset_rate_khz': 'flux ramp reset rate, kHz',
-    'tune.fraction_full_scale': 'flux ramp amplitude as a fraction of the DAC full scale',
-    'flux_ramp.num_flux_ramp_counter_bits': 'width of the flux ramp counter, 20 or 32',
     'timing.timing_reference': "where the carrier takes its timing from, one of cryodaq.timing.MODES, or null",
 }
 
 #: The per-band configuration keys and the register each is written to, in the
-#: order they are written. ``feedback_limit_khz`` is converted to the register's
-#: units first (``feedback_limit_register``); the rest are written as they are.
+#: order they are written: the band's own, then the resonator operations'
+#: parameters. Written as they are.
 BAND_REGISTERS: Tuple[Tuple[str, str], ...] = (
     ('iq_swap_in', 'band[{band}].dsp.iq_swap_in'),
     ('iq_swap_out', 'band[{band}].dsp.iq_swap_out'),
     ('band_delay_us', 'band[{band}].delay_us'),
-    ('lms_gain', 'band[{band}].lms.gain'),
-    ('trigger_reset_delay', 'band[{band}].trigger_reset_delay'),
-    ('feedback_enable', 'band[{band}].feedback.enable'),
-    ('feedback_gain', 'band[{band}].feedback.gain'),
-    ('feedback_limit_khz', 'band[{band}].feedback.limit'),
-    ('feedback_polarity', 'band[{band}].feedback.polarity'),
     ('gradient_descent_gain', 'band[{band}].ops.gradient_descent.gain'),
     ('gradient_descent_averages', 'band[{band}].ops.gradient_descent.averages'),
     ('gradient_descent_converge_hz', 'band[{band}].ops.gradient_descent.converge_hz'),
@@ -96,18 +89,6 @@ OPTIONAL_BAND_KEYS = ('iq_swap_in', 'iq_swap_out')
 # Hardware some platforms do not have, asked of the platform map by the name
 # that would be written.
 ATTENUATORS = 'bay[*].attenuator[*].uc'
-
-def feedback_limit_register(limit_khz: float, digitizer_mhz: float, n_subbands: int) -> int:
-    """The tracking feedback limit as the firmware's register value.
-
-    The register is a fraction of the subband bandwidth in UFix_16_16; a limit
-    above half the subband bandwidth is clamped there, since a larger
-    deviation would alias into the next subband.
-    """
-    subband_bandwidth_mhz = 2 * digitizer_mhz / n_subbands
-    limit_mhz = min(limit_khz / 1000., subband_bandwidth_mhz / 2)
-    return int(math.floor(limit_mhz / (subband_bandwidth_mhz / 2 ** 16.)))
-
 
 def attenuator_of(values: Mapping[str, Any], band: int) -> int:
     """The attenuator number wired to ``band``, from the configuration's ``attenuator`` table.
@@ -263,9 +244,10 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         Seconds the server's procedure is given.
     record : bool, optional
         Record the configuration at the end. An application whose setup has
-        more to do after this -- its own default state -- passes False and
-        records itself (``Session.record_config``) once all of it has run, so
-        that a part that fails leaves no record.
+        more to do after this -- the tracking modality's registers
+        (:func:`cryodaq.tracking.apply_config`), its own default state --
+        passes False and records itself (``Session.record_config``) once all
+        of it has run, so that a part that fails leaves no record.
     extra : mapping, optional
         Kept with the record: the application's version, the file it started from.
 
@@ -330,9 +312,6 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
             v = value(band, key)
             if key in OPTIONAL_BAND_KEYS and v is None:
                 continue
-            if key == 'feedback_limit_khz':
-                v = feedback_limit_register(v, sess.get(f'band[{band}].digitizer_rate_mhz'),
-                                            sess.get(f'band[{band}].n_subbands'))
             sess.set(name.format(band=band), v)
 
     # Hardware some platforms do not have, asked of the map by name.
@@ -344,35 +323,20 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
 
     log.log(LOG_INFO, "Turning off tones")
     for band in configured_bands:
-        zeros = [0] * int(sess.get(f'band[{band}].n_channels'))
-        sess.set(f'band[{band}].tone.amplitude', zeros)
-        sess.set(f'band[{band}].feedback.enable_array', zeros)
+        sess.set(f'band[{band}].tone.amplitude', [0] * int(sess.get(f'band[{band}].n_channels')))
 
     # To take science data, each slot receives timing from the backplane or
     # the rear module's fibre; the front-panel external reference also serves.
-    # The timing source is selected before the flux ramp is set up, so that the
-    # ramp rate the timing system triggers is programmed from the configured
-    # rate (`set_flux_ramp` writes the selector only when the ramp is timed
-    # externally); selected after the ramp, a first setup would leave the
-    # selector at its reset value. The ramp is turned off beforehand so its
-    # trigger source does not change under a ramp a previous session left on.
+    # Selected before the tracking modality applies its configuration, so that
+    # the ramp the timing system triggers is programmed from the reference in
+    # force.
     if reference is not None:
-        sess.set('flux_ramp.enable', 0)
         log.log(LOG_USER, "Configuring the system to take timing from %s", reference)
         timing.select(sess, reference)
 
-    # The flux ramp from the configuration (turned off first, inside). An
-    # amplitude an operation measured since reaches here through the record
-    # (`Session.record_measured`), laid over the file at the next load, not
-    # as a value held on an instance.
-    tracking.set_flux_ramp(sess, resolved.get('tune.reset_rate_khz'), resolved.get('tune.fraction_full_scale'),
-                           counter_bits=resolved.get('flux_ramp.num_flux_ramp_counter_bits'),
-                           band=configured_bands[0])
-
-    # The data path enabled: the firmware frames each flux ramp period into
-    # the processor, with this payload size and a mask of one channel. Nothing
-    # is written or sent anywhere by this; a caller opens a file or starts a
-    # stream for that.
+    # The data path enabled, with this payload size and a mask of one channel.
+    # Nothing is written or sent anywhere by this; a caller opens a file or
+    # starts a stream for that.
     sess.set('stream.enable', 1)
     sess.set('stream.payload_size', payload_size)
     sess.set('stream.channel_mask', [0])

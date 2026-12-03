@@ -130,6 +130,13 @@ def select(sess: Any, wanted: str) -> None:
     slot = sess.get('carrier.slot_number')
     log.log(LOG_USER, "System configured for %s timing.  Reconfiguring slot %s for %s timing.",
             current, slot, wanted)
+    # The flux ramp's trigger source is among what changes below: a ramp a
+    # previous session left running is stopped first, so it is not triggered
+    # from a source mid-change. The ramp is the tracking modality's, not this
+    # module's: this write and the trigger source move there with the
+    # modality's next step (cryodaq.tracking), which will set the source from
+    # the mode in force; until then whoever owns the ramp turns it on again.
+    sess.set('flux_ramp.enable', 0)
 
     bays = clock_bays(sess)
     # The clock chips' registers are written only while the chip is enabled.

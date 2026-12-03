@@ -7,8 +7,10 @@ procedure is waited for before its verdict is read, and is not run again on a
 configured server unless forced; a failed procedure ends the setup with no
 record, and a caller that records itself (record=False) gets none written; a
 per-band value is written only where the configuration names one; hardware the
-platform map does not declare is not written; the flux ramp's registers take
-the values the formulas give for the spine's witness; and a timing mode
+platform map does not declare is not written; the core writes nothing of the
+tracking modality's, which applies its own (`cryodaq.tracking.apply_config`:
+the loop's registers and the flux ramp with the values the formulas give for
+the spine's witness); and a timing mode
 selected is the mode read back. None of it needs rogue: the session is stood in
 by a dictionary that records what was written and answers what was read.
 """
@@ -22,7 +24,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'python'))
 
 import cryodaq  # noqa: E402
 from cryodaq import SetupError, config, platform, timing, tracking  # noqa: E402
-from cryodaq._setup import BAND_REGISTERS, CONFIGURATION_KEYS, feedback_limit_register  # noqa: E402
+from cryodaq._setup import BAND_REGISTERS, CONFIGURATION_KEYS  # noqa: E402
+from cryodaq.tracking import feedback_limit_register  # noqa: E402
 
 BAND = 4
 # The band-4 values of a typical site file, every per-band key setup() writes.
@@ -146,6 +149,13 @@ class Session:
         return [v for n, v in self.writes if n == name]
 
 
+def with_tracking(sess, resolved, **kwargs):
+    """``cryodaq.setup`` then the tracking modality's configuration, as ``pysmurf.setup`` runs them."""
+    out = cryodaq.setup(sess, resolved, **kwargs)
+    tracking.apply_config(sess, resolved, kwargs.get('bands'))
+    return out
+
+
 def ok_setup(sess, **kwargs):
     cfg = resolved()
     assert cryodaq.setup(sess, cfg, **kwargs) is cfg, 'setup() did not return the configuration it recorded'
@@ -228,11 +238,25 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     # loaded; every other per-band key is written.
     sess = ok_setup(Session(values=GEOMETRY))
     assert sess.written(f'band[{BAND}].dsp.iq_swap_in') == [] and sess.written(f'band[{BAND}].dsp.iq_swap_out') == []
-    assert sess.written(f'band[{BAND}].lms.gain') == [7] and sess.written(f'band[{BAND}].delay_us') == [2.4]
+    assert sess.written(f'band[{BAND}].delay_us') == [2.4]
+    assert sess.written(f'band[{BAND}].ops.gradient_descent.gain') == [0.05]
+    # The tracking modality's registers are its own, not the core's: the core
+    # writes none of them -- the set measured by running the modality alone,
+    # not a list that could miss one.
+    alone = Session(values=GEOMETRY)
+    tracking.apply_config(alone, resolved())
+    owned = {n for n, _ in alone.writes}
+    assert len(owned) > 10, f'the modality alone wrote only {sorted(owned)}; the case is moot'
+    tracked = [n for n, _ in sess.writes if n in owned]
+    assert tracked == [], f'the core wrote the tracking modality\'s registers: {tracked}'
+    sess = Session(values=GEOMETRY)
+    with_tracking(sess, resolved())
+    assert sess.written(f'band[{BAND}].lms.gain') == [7] and sess.written(f'band[{BAND}].trigger_reset_delay') == [60]
     # 225 kHz on a 614.4 MHz digitizer with 512 subbands: 2.4 MHz of subband
     # bandwidth, so 0.225 / (2.4 / 65536) = 6144 = 0x1800.
     assert sess.written(f'band[{BAND}].feedback.limit') == [0x1800], sess.written(f'band[{BAND}].feedback.limit')
     assert feedback_limit_register(5000.0, 614.4, 512) == 0x8000, 'a limit above half the subband bandwidth clamps there'
+    assert sess.written(f'band[{BAND}].feedback.enable_array') == [[0] * 512], 'every channel\'s feedback is off'
 
     named = resolved()
     named.values['bands'][str(BAND)]['iq_swap_out'] = 1
@@ -255,8 +279,10 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     del plain['hash']                                      # the stand-in's is not a hash of its values
     restored = config.Resolved.from_dict(json.loads(json.dumps(plain, sort_keys=True)))
     sess = Session(values=GEOMETRY)
-    assert cryodaq.setup(sess, restored) is restored
-    assert sess.writes == ok_setup(Session(values=GEOMETRY)).writes, 'a restored resolution set up differently'
+    assert with_tracking(sess, restored) is restored
+    reference = Session(values=GEOMETRY)
+    with_tracking(reference, resolved())
+    assert sess.writes == reference.writes, 'a restored resolution set up differently'
     assert any(name.startswith('bay[') for name, _ in sess.writes), 'no attenuator was written; the case is moot'
 
     # No band configured: refused before anything is touched.
@@ -336,11 +362,12 @@ def check_the_flux_ramp_takes_the_values_the_formulas_give():
     else:
         raise AssertionError('an unreachable amplitude was not refused')
 
-    # setup() sets the ramp from the configuration, after turning the tones off.
-    sess = ok_setup(Session(values=GEOMETRY))
+    # The modality sets the ramp from the configuration, after the tones are off.
+    sess = Session(values=GEOMETRY)
+    with_tracking(sess, resolved())
     assert sess.written('flux_ramp.ramp_max_cnt') == [76799]
-    tones_off = sess.writes.index((f'band[{BAND}].tone.amplitude', sess.written(f'band[{BAND}].tone.amplitude')[0]))
-    assert tones_off < sess.writes.index(('flux_ramp.ramp_max_cnt', 76799))
+    names = [n for n, _ in sess.writes]
+    assert names.index(f'band[{BAND}].tone.amplitude') < names.index('flux_ramp.ramp_max_cnt')
     assert len(sess.written(f'band[{BAND}].tone.amplitude')[0]) == 512, 'every channel of the band is off'
 
 
@@ -381,20 +408,22 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     sess = ok_setup(Session(values={**GEOMETRY, 'carrier.slot_number': 3}), )
     assert not any('crossbar' in n for n, _ in sess.writes), 'no reference named, none selected'
     sess = Session(values={**GEOMETRY, 'carrier.slot_number': 3, 'timing.rx_link_up': 1})
-    cryodaq.setup(sess, resolved(**{'timing.timing_reference': 'backplane'}))
+    with_tracking(sess, resolved(**{'timing.timing_reference': 'backplane'}))
     assert timing.mode(sess) == 'backplane'
 
-    # The timing source is selected before the flux ramp is set up, with the
-    # ramp off, so that on a board that was triggering its ramp internally the
-    # rate the timing system triggers is programmed from the configured rate
-    # (4 kHz is selector 6); selected after, the selector kept its reset value.
+    # The timing selection turns the ramp off before it changes the ramp's
+    # trigger source, and runs before the modality sets the ramp up, so
+    # that on a board that was triggering its ramp internally the rate the
+    # timing system triggers is programmed from the configured rate (4 kHz is
+    # selector 6); selected after, the selector kept its reset value.
     names = [n for n, _ in sess.writes]
     off, source, ramp, selector = (names.index('flux_ramp.enable'), names.index('flux_ramp.start_mode'),
                                    names.index('flux_ramp.ramp_max_cnt'), names.index('timing.evr_channel[0].rate_select'))
     assert off < source < ramp < selector, f'order: off {off}, source {source}, ramp {ramp}, selector {selector}'
     assert sess.written('timing.evr_channel[0].rate_select') == [6], sess.written('timing.evr_channel[0].rate_select')
     assert sess.written('flux_ramp.start_mode') == [timing.RAMP_TIMING]
-    internal = ok_setup(Session(values={**GEOMETRY, 'carrier.slot_number': 3}))
+    internal = Session(values={**GEOMETRY, 'carrier.slot_number': 3})
+    with_tracking(internal, resolved())
     assert internal.written('timing.evr_channel[0].rate_select') == [], 'an internally triggered ramp has no timing rate'
     bad = Session(values=GEOMETRY)
     e = refused(cryodaq.setup, bad, resolved(**{'timing.timing_reference': 'gps'}))
@@ -409,10 +438,11 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
 
 
 def check_a_caller_that_records_itself_gets_no_record_written():
-    # An application's setup has more to do after the readout's -- its own
-    # default state -- and records once all of it has run: with record=False
-    # the readout is set up, the old record is still cleared, and none is
-    # written here, so a part that fails after this leaves none.
+    # An application's setup has more to do after the readout's -- the tracking
+    # modality's registers, its own default state -- and records once all of it
+    # has run: with record=False the readout is set up, the old record is still
+    # cleared, and none is written here, so a part that fails after this leaves
+    # none.
     sess = Session(values=GEOMETRY, configured=True, record=resolved())
     cfg = resolved()
     assert cryodaq.setup(sess, cfg, force=True, record=False) is cfg
@@ -425,7 +455,8 @@ def check_every_key_setup_reads_is_a_documented_core_key():
     # core's, and are listed in one place for the application to lay out. The
     # keys the function actually reads -- measured by giving it a resolution
     # that records every lookup -- are all listed, and the list names nothing
-    # the function does not read.
+    # the function does not read; the tracking modality's keys (``tune.``,
+    # ``flux_ramp.``) are not among them.
     looked_up = set()
 
     class Recording(config.Resolved):
@@ -445,6 +476,8 @@ def check_every_key_setup_reads_is_a_documented_core_key():
     assert 'bands.<n>.<key>' in looked_up and 'attenuator.att<k>' in documented
     assert documented - looked_up == {'attenuator.att<k>'}, \
         f'CONFIGURATION_KEYS lists keys setup() does not read: {documented - looked_up}'
+    assert not any(key.startswith(('tune.', 'flux_ramp.')) for key in looked_up), \
+        f'the core reads the modality\'s keys: {looked_up}'
     assert all(key in BAND_REGISTERS_KEYS for key in BAND_BLOCK if key in BAND_REGISTERS_KEYS)
 
 

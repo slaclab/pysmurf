@@ -46,23 +46,26 @@ Setting up a system
 ``setup`` runs the server's configuration procedure and waits for it, then puts
 the readout in its operating state from a resolved configuration and records
 what it applied; the sections it reads are listed in ``CONFIGURATION_KEYS``.
-An application's setup -- :func:`pysmurf.setup` for a SMuRF, which
-``SmurfControl.setup()`` calls -- runs ``setup`` without its record, then what
-it brings to its default state, and records.
+What is not every readout's is not in it: the tracking modality applies its own
+(``cryodaq.tracking.apply_config``), and an application's setup --
+:func:`pysmurf.setup` for a SMuRF, which ``SmurfControl.setup()`` calls -- runs
+``setup`` without its record, then the modality's, then its own, and records.
 
 .. automodule:: cryodaq._setup
     :members: setup, configure_server, CONFIGURATION_KEYS, BAND_REGISTERS,
-              OPTIONAL_BAND_KEYS, feedback_limit_register
+              OPTIONAL_BAND_KEYS
     :undoc-members:
 
 tracking
 --------
 
-The flux-ramp modality, client side: the sawtooth every SQUID is modulated
-with, set from a reset rate and an amplitude.
+The tracking modality, client side: the flux ramp -- the sawtooth every SQUID
+is modulated with -- and the tone-tracking loop that runs on its demodulation.
+``apply_config`` writes the loop's per-band registers and sets the ramp from a
+configuration's reset rate and amplitude.
 
 .. automodule:: cryodaq.tracking
-    :members: set_flux_ramp, TIMING_RAMP_RATES_KHZ
+    :members: apply_config, feedback_limit_register, set_flux_ramp, TIMING_RAMP_RATES_KHZ
     :undoc-members:
 
 timing

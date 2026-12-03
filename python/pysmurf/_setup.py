@@ -8,8 +8,10 @@
 # Description:
 #    Setting a SMuRF system up for detector readout, as a function over a
 #    session. The readout core's ``cryodaq.setup`` brings the readout to its
-#    operating state; this runs it, then the detector biases zeroed
-#    (``pysmurf.bias``), and records the configuration once all of it has run.
+#    operating state; this runs it, then the tracking modality's configuration
+#    (the flux ramp and the loop's registers, ``cryodaq.tracking``), then the
+#    detector biases zeroed (``pysmurf.bias``), and records the configuration
+#    once all of it has run.
 #
 #        import cryodaq, pysmurf
 #        with cryodaq.connect('crate:4') as sess:
@@ -27,7 +29,7 @@
 # copied, modified, propagated, or distributed except according to the terms
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
-"""Set a SMuRF system up for detector readout: the readout's setup, then the application's."""
+"""Set a SMuRF system up for detector readout: the readout's setup, the tracking modality's, the application's."""
 from typing import Any, Mapping, Optional
 
 import cryodaq
@@ -41,7 +43,9 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     """Set the system up for detector readout, and record the configuration.
 
     In order: the readout's setup (:func:`cryodaq.setup`: the server's
-    procedure, then the readout's operating state), the detector biases zeroed
+    procedure, then the readout's operating state), the tracking modality's
+    configuration (:func:`cryodaq.tracking.apply_config`: the loop's per-band
+    registers, feedback off, the flux ramp), the detector biases zeroed
     (:func:`pysmurf.bias.detectors_off`), then the record. The record carries
     the server's pysmurf version and the configuration file it started from;
     a part that fails leaves none. Server and client are one release: the
@@ -62,7 +66,7 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         The configuration: what is written, and what is recorded.
     bands : mapping, optional
         Band to ``{key: value}``: per-band values to write in place of the
-        configuration's, as :func:`cryodaq.setup` takes them.
+        configuration's, as :func:`cryodaq.setup` and the modality take them.
     force : bool, optional
         Set up again a system a setup has already configured.
     payload_size : int, optional
@@ -84,6 +88,7 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     """
     cryodaq.setup(sess, resolved, bands=bands, force=force, payload_size=payload_size, timeout=timeout,
                   record=False)
+    cryodaq.tracking.apply_config(sess, resolved, bands)
     bias.detectors_off(sess, resolved)
     # The server's version is what the record names: it is the server that
     # applied the configuration, and the client may be another release.
