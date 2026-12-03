@@ -8,17 +8,16 @@
 # Description:
 #    Setting a SMuRF system up for detector readout, as a function over a
 #    session. The readout core's ``cryodaq.setup`` brings the readout to its
-#    operating state and records the configuration; this module is what the
-#    application adds to it -- the detector biases zeroed and the cryostat
-#    card's amplifiers at their defaults -- and the order it all runs in.
+#    operating state; this runs it, then the detector biases zeroed
+#    (``pysmurf.bias``), and records the configuration once all of it has run.
 #
 #        import cryodaq, pysmurf
 #        with cryodaq.connect('crate:4') as sess:
 #            resolved = pysmurf.client.config.load(cfg_file)
-#            pysmurf.setup(sess, resolved, detectors_off=..., cryocard_defaults=...)
+#            pysmurf.setup(sess, resolved)
 #
-#    ``SmurfControl.setup()`` is the legacy client's way in: it calls this with
-#    its own methods for the two steps and turns the outcome into its ``bool``.
+#    ``SmurfControl.setup()`` is the legacy client's way in: it calls this and
+#    turns the outcome into its ``bool``.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -28,31 +27,32 @@
 # copied, modified, propagated, or distributed except according to the terms
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
-"""Set a SMuRF system up for detector readout: the readout's setup with the application's steps."""
-from typing import Any, Callable, Mapping, Optional
+"""Set a SMuRF system up for detector readout: the readout's setup, then the application's."""
+from typing import Any, Mapping, Optional
 
 import cryodaq
 from cryodaq import config
-
-# The name of each of the application's steps, as the setup logs it.
-DETECTORS_OFF = 'detector biases off'
-CRYOCARD_DEFAULTS = 'cryostat card defaults'
+from pysmurf import bias
 
 
-def setup(sess: Any, resolved: config.Resolved, *, detectors_off: Callable[[], None],
-          cryocard_defaults: Callable[[], None], bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
+def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
           force: bool = False, payload_size: int = 2048, timeout: float = cryodaq.CONFIGURE_TIMEOUT_S,
           config_file: Optional[str] = None) -> config.Resolved:
     """Set the system up for detector readout, and record the configuration.
 
-    The readout's setup (:func:`cryodaq.setup`) runs the server's procedure
-    and brings the readout to its operating state; the application's two steps
-    run after it and before the record: the detector biases zeroed, then the
-    cryostat card's amplifiers biased to their defaults where a card is present.
-    The record carries the server's pysmurf version and the configuration file
-    it started from. Server and client are one release: the server's procedure
-    is part of the setup, and a server from another release may do it
-    differently; a version that is not the client's is logged at connection.
+    In order: the readout's setup (:func:`cryodaq.setup`: the server's
+    procedure, then the readout's operating state), the detector biases zeroed
+    (:func:`pysmurf.bias.detectors_off`), then the record. The record carries
+    the server's pysmurf version and the configuration file it started from;
+    a part that fails leaves none. Server and client are one release: the
+    server's procedure is part of the setup, and a server from another
+    release may do it differently; a version that is not the client's is
+    logged at connection.
+
+    The cryostat card's amplifiers are not biased here: the card is the
+    platform's, and its defaults are the legacy client's
+    (``SmurfControl.setup()`` applies them after this) until the platform
+    offers the card as a capability.
 
     Parameters
     ----------
@@ -60,13 +60,6 @@ def setup(sess: Any, resolved: config.Resolved, *, detectors_off: Callable[[], N
         The system.
     resolved : Resolved
         The configuration: what is written, and what is recorded.
-    detectors_off : callable
-        Zeroes every detector bias. The client's ``set_tes_bias_off``, which
-        holds the bias-group tables.
-    cryocard_defaults : callable
-        Brings the cryostat card to its defaults where one is connected, and
-        does nothing where none is. The client's, which holds the amplifier
-        tables and the card.
     bands : mapping, optional
         Band to ``{key: value}``: per-band values to write in place of the
         configuration's, as :func:`cryodaq.setup` takes them.
@@ -87,12 +80,14 @@ def setup(sess: Any, resolved: config.Resolved, *, detectors_off: Callable[[], N
     Raises
     ------
     cryodaq.SetupError
-        Refused or failed, as :func:`cryodaq.setup` raises it; a step of the
-        application's that raises ends the setup with no record, as there.
+        Refused or failed, as :func:`cryodaq.setup` raises it.
     """
+    cryodaq.setup(sess, resolved, bands=bands, force=force, payload_size=payload_size, timeout=timeout,
+                  record=False)
+    bias.detectors_off(sess, resolved)
     # The server's version is what the record names: it is the server that
     # applied the configuration, and the client may be another release.
     extra = {'pysmurf_version': sess.get('application.version'), 'config_file': config_file}
-    return cryodaq.setup(sess, resolved, bands=bands, force=force, payload_size=payload_size, timeout=timeout,
-                         application_steps=((DETECTORS_OFF, detectors_off), (CRYOCARD_DEFAULTS, cryocard_defaults)),
-                         extra=extra)
+    record = sess.record_config(resolved, extra=extra)
+    sess.log.log(cryodaq.LOG_INFO, "Recorded the resolved configuration; %s", record)
+    return resolved

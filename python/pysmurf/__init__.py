@@ -46,6 +46,8 @@ except (ImportError, LookupError):
 # client can know it without importing rogue.
 APPLICATION = 'pysmurf'
 
-# Setting a system up for detector readout, as a function over a session; the
-# readout core's setup with this application's steps.
+# Setting a system up for detector readout, as a function over a session: the
+# readout core's setup, then this application's own. Detector biasing over a
+# session is pysmurf.bias.
+from pysmurf import bias  # noqa: E402,F401
 from pysmurf._setup import setup  # noqa: E402,F401

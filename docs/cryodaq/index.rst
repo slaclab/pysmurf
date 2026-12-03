@@ -46,8 +46,9 @@ Setting up a system
 ``setup`` runs the server's configuration procedure and waits for it, then puts
 the readout in its operating state from a resolved configuration and records
 what it applied; the sections it reads are listed in ``CONFIGURATION_KEYS``.
-An application passes what it brings to its default state as steps:
-:func:`pysmurf.setup` is pysmurf's, and ``SmurfControl.setup()`` calls that.
+An application's setup -- :func:`pysmurf.setup` for a SMuRF, which
+``SmurfControl.setup()`` calls -- runs ``setup`` without its record, then what
+it brings to its default state, and records.
 
 .. automodule:: cryodaq._setup
     :members: setup, configure_server, CONFIGURATION_KEYS, BAND_REGISTERS,

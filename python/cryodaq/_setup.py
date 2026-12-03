@@ -23,8 +23,9 @@
 #    application's configuration carries them under these names, as it carries
 #    the core's directories under ``paths`` (cryodaq.Paths), and adds its own
 #    sections beside them. What an application brings to its default state as
-#    part of setting up -- detector biases, amplifier gates -- it passes in as
-#    steps, run before the record is written.
+#    part of setting up -- detector biases, amplifier gates -- is its own
+#    setup's, which runs this without its record (record=False), then its own
+#    parts, and records once all of it has run.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -36,7 +37,7 @@
 #-----------------------------------------------------------------------------
 import math
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 from cryodaq import config, timing, tracking
 from cryodaq._errors import SetupError
@@ -95,9 +96,6 @@ OPTIONAL_BAND_KEYS = ('iq_swap_in', 'iq_swap_out')
 # Hardware some platforms do not have, asked of the platform map by the name
 # that would be written.
 ATTENUATORS = 'bay[*].attenuator[*].uc'
-
-Step = Tuple[str, Callable[[], None]]
-
 
 def feedback_limit_register(limit_khz: float, digitizer_mhz: float, n_subbands: int) -> int:
     """The tracking feedback limit as the firmware's register value.
@@ -234,7 +232,7 @@ def _run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, po
 
 def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
           force: bool = False, payload_size: int = 2048, timeout: float = CONFIGURE_TIMEOUT_S,
-          application_steps: Sequence[Step] = (), extra: Optional[Mapping[str, Any]] = None) -> config.Resolved:
+          record: bool = True, extra: Optional[Mapping[str, Any]] = None) -> config.Resolved:
     """Set the system up: the server's procedure, then the operating state, then the record.
 
     Refused when a setup has already configured the system while this server
@@ -263,18 +261,19 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         Setting up enables the path and does not start a stream.
     timeout : float, optional
         Seconds the server's procedure is given.
-    application_steps : sequence of tuple, optional
-        ``(step name, callable)`` pairs: what the application brings to its
-        default state as part of setting up, run in order after the readout's
-        operating state and before the record. A step that raises ends the
-        setup with no record.
+    record : bool, optional
+        Record the configuration at the end. An application whose setup has
+        more to do after this -- its own default state -- passes False and
+        records itself (``Session.record_config``) once all of it has run, so
+        that a part that fails leaves no record.
     extra : mapping, optional
         Kept with the record: the application's version, the file it started from.
 
     Returns
     -------
     Resolved
-        The configuration recorded: ``resolved`` itself.
+        The configuration applied, and recorded unless ``record`` is False:
+        ``resolved`` itself.
 
     Raises
     ------
@@ -378,11 +377,9 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     sess.set('stream.payload_size', payload_size)
     sess.set('stream.channel_mask', [0])
 
-    for name, step in application_steps:
-        log.log(LOG_INFO, "setup: %s", name)
-        step()
-
     log.log(LOG_USER, "Done with setup.")
+    if not record:
+        return resolved
 
     # The configuration this client was given, recorded on the server and on
     # disk. It is the file's resolution, not the values a caller may have

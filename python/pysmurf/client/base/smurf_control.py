@@ -342,10 +342,11 @@ class SmurfControl(SmurfCommandMixin,
         processor's payload size and channel mask set, the TES biases
         zeroed, the cryostat card's amplifier defaults where a card is
         present, and the timing reference selected. What runs is
-        :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup` with the
-        application's two steps -- given this client's live per-band values
-        and its methods for the two steps; this method turns its outcome into
-        the ``bool`` callers expect, and pauses hardware logging around it.
+        :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup` and the
+        detector biases -- given this client's live per-band values, then
+        this client's cryostat card
+        defaults; this method turns the outcome into the ``bool`` callers
+        expect, and pauses hardware logging around it.
 
         If system configuration fails, returns `False`, otherwise
         returns `True`. A failure is reported by the server with the name of
@@ -401,9 +402,11 @@ class SmurfControl(SmurfCommandMixin,
             pysmurf.setup(
                 self._session, self.config, bands=self._per_band_values(),
                 force=force_configure, payload_size=payload_size,
-                detectors_off=self.set_tes_bias_off,
-                cryocard_defaults=self._cryocard_defaults,
                 config_file=self._cfg_file)
+            # The cryostat card is the platform's; until it is offered as a
+            # capability, its defaults are this client's, applied once the
+            # system is set up.
+            self._cryocard_defaults()
             return True
         except cryodaq.SetupError as e:
             self.log(f'\033[91m{e}\033[00m', self.LOG_ERROR)
@@ -424,7 +427,12 @@ class SmurfControl(SmurfCommandMixin,
                 for band in self._bands}
 
     def _cryocard_defaults(self):
-        """Read the cryostat card's temperature and bias its amplifier gates, where there is one."""
+        """Read the cryostat card's temperature and bias its amplifier gates, where there is one.
+
+        Not part of :func:`pysmurf.setup`: the card is reached through this
+        client's ``CryoCard`` and amplifier tables, which move when the
+        platform offers the card as a capability.
+        """
         try:
             if self.platform_has('rtm.cryocard.write'):
                 ## Removed this because better error handling for cc
