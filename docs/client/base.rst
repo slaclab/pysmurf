@@ -26,4 +26,9 @@ smurf_config_properties
 setup
 -----
 .. automodule:: pysmurf._setup
-    :members: setup, DETECTORS_OFF, CRYOCARD_DEFAULTS
+    :members: setup
+
+bias
+----
+.. automodule:: pysmurf.bias
+    :members:

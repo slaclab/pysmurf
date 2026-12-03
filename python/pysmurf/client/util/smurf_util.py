@@ -25,6 +25,7 @@ import numpy as np
 from scipy import signal
 
 import cryodaq
+import pysmurf.bias
 from pysmurf.client.base import SmurfBase
 from pysmurf.client.util.SmurfFileReader import SmurfStreamReader
 from pysmurf.client.util.pub import set_action
@@ -2912,18 +2913,20 @@ class SmurfUtilMixin(SmurfBase):
     def set_tes_bias_off(self, **kwargs):
         r"""Sets all TES bias groups to zero volts.
 
+        Forwards to :func:`pysmurf.bias.detectors_off` with this client's
+        configuration.
+
         Args
         ----
         \**kwargs
-            Arbitrary keyword arguments.  Passed directly to
-            :func:`set_tes_bias_bipolar_array`.
+            Kept for callers that pass them; nothing reads them.
 
         See Also
         --------
         :func:`set_tes_bias_bipolar_array` : Set individual group voltages.
         :func:`all_off` : Turn off biases, tones, and flux ramp.
         """
-        self.set_tes_bias_bipolar_array(np.zeros(self._n_bias_groups), **kwargs)
+        pysmurf.bias.detectors_off(self._session, self.config)
 
     def get_tes_bias_bipolar(self, bias_group, return_raw=False, **kwargs):
         """

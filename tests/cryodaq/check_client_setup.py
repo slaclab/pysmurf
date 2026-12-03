@@ -4,13 +4,13 @@
 What `cryodaq.setup` promises and what this holds it to: it is gated on the
 record it writes, not on the server's own configured flag; the server's
 procedure is waited for before its verdict is read, and is not run again on a
-configured server unless forced; a failed procedure, or an application step
-that raises, ends the setup with no record; a per-band value is written only
-where the configuration names one; hardware the platform map does not declare
-is not written; the flux ramp's registers take the values the formulas give for
-the spine's witness; and a timing mode selected is the mode read back. None of
-it needs rogue: the session is stood in by a dictionary that records what was
-written and answers what was read.
+configured server unless forced; a failed procedure ends the setup with no
+record, and a caller that records itself (record=False) gets none written; a
+per-band value is written only where the configuration names one; hardware the
+platform map does not declare is not written; the flux ramp's registers take
+the values the formulas give for the spine's witness; and a timing mode
+selected is the mode read back. None of it needs rogue: the session is stood in
+by a dictionary that records what was written and answers what was read.
 """
 import argparse
 import json
@@ -408,32 +408,16 @@ def check_a_timing_mode_selected_is_the_mode_read_back():
     assert timing.mode(one) == 'ext_ref'
 
 
-def check_application_steps_run_before_the_record_and_a_failure_leaves_none():
-    # What the application brings to its default state is run in order after
-    # the readout's operating state and before the record; one that raises
-    # ends the setup with no record.
-    order = []
-    sess = Session(values=GEOMETRY)
-    sess.record_config = lambda resolved, extra=None: order.append('record') or pathlib.Path('/r')
-    steps = (('biases off', lambda: order.append(('biases', len(sess.writes)))),
-             ('cryostat card', lambda: order.append('card')))
-    cryodaq.setup(sess, resolved(), application_steps=steps, extra={'who': 'check'})
-    assert order[0][0] == 'biases' and order[1:] == ['card', 'record'], order
-    assert order[0][1] == len(sess.writes), 'the steps run after every readout write'
-
-    class Boom(Exception):
-        pass
-
-    def boom():
-        raise Boom()
-    sess = Session(values=GEOMETRY)
-    try:
-        cryodaq.setup(sess, resolved(), application_steps=(('boom', boom),))
-    except Boom:
-        pass
-    else:
-        raise AssertionError('the step failure was swallowed')
-    assert sess.records == [] and sess.cleared == 1
+def check_a_caller_that_records_itself_gets_no_record_written():
+    # An application's setup has more to do after the readout's -- its own
+    # default state -- and records once all of it has run: with record=False
+    # the readout is set up, the old record is still cleared, and none is
+    # written here, so a part that fails after this leaves none.
+    sess = Session(values=GEOMETRY, configured=True, record=resolved())
+    cfg = resolved()
+    assert cryodaq.setup(sess, cfg, force=True, record=False) is cfg
+    assert sess.records == [] and sess.cleared == 1, (sess.records, sess.cleared)
+    assert sess.written('stream.channel_mask') == [[0]], 'the readout was not set up'
 
 
 def check_every_key_setup_reads_is_a_documented_core_key():
