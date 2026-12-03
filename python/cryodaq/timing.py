@@ -10,7 +10,9 @@
 #    running), the crate backplane, or the timing fibre on its rear module.
 #    One function reads the mode the registers describe, one selects a mode by
 #    configuring the timing crossbar, the converter clock chips where the
-#    platform has them, the trigger logic and the flux ramp's trigger source.
+#    platform has them and the trigger logic. What the timing triggers is not
+#    this module's: the flux ramp's trigger source is the tracking modality's
+#    (cryodaq.tracking), set from the mode this module reports.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -44,8 +46,6 @@ CLOCK_INPUT = {
     'external': {'bay[{bay}].clock_input.enable': 0x08, 'bay[{bay}].clock_input.select': 0x0a},
 }
 CLOCK_INPUT_NAMES = tuple(CLOCK_INPUT['ext_ref'])
-# The flux ramp's trigger source: the internal counter, or the timing system.
-RAMP_INTERNAL, RAMP_TIMING = 0, 1
 # How long the recovered clock is given to come up after the crossbar changes.
 LINK_SETTLE_S = 1.0
 
@@ -67,12 +67,11 @@ def clock_bays(sess: Any) -> List[int]:
 def mode(sess: Any) -> Optional[str]:
     """The timing mode the registers describe, or None if they describe no known one.
 
-    Read from the timing crossbar, the flux ramp's trigger source, the trigger
-    logic and the clock chips where the platform has them. For ``backplane``
-    and ``fiber`` an error is logged when no external timing is being received.
+    Read from the timing crossbar, the trigger logic and the clock chips where
+    the platform has them. For ``backplane`` and ``fiber`` an error is logged
+    when no external timing is being received.
     """
     crossbar = tuple(sess.get(f'crossbar.output[{i}].config') for i in range(4))
-    ramp_source = sess.get('flux_ramp.start_mode')
     channel_enabled = sess.get('timing.evr_channel[0].enable')
     destination = sess.node('timing.evr_channel[0].dest_type').getDisp()
     trigger_enabled = sess.get('timing.evr_trigger[0].enable')
@@ -84,10 +83,10 @@ def mode(sess: Any) -> Optional[str]:
         return all(clocks[bay][name] == value for bay in bays
                    for name, value in CLOCK_INPUT[selection].items())
 
-    if crossbar == CROSSBAR['ext_ref'] and ramp_source == RAMP_INTERNAL and clocks_are('ext_ref'):
+    if crossbar == CROSSBAR['ext_ref'] and clocks_are('ext_ref'):
         return 'ext_ref'
-    if (ramp_source == RAMP_TIMING and channel_enabled == 1 and destination == 'All' and
-            trigger_enabled == 1 and clocks_are('external')):
+    if (channel_enabled == 1 and destination == 'All' and trigger_enabled == 1 and
+            clocks_are('external')):
         found = None
         if crossbar == CROSSBAR['fiber']:
             found = 'fiber'
@@ -113,6 +112,11 @@ def select(sess: Any, wanted: str) -> None:
     and ``fiber`` the recovered clock is checked after a settling time and an
     error logged when no timing is received.
 
+    What the timing triggers is left alone too: a flux ramp takes its trigger
+    source from the mode in force through the tracking modality
+    (:func:`cryodaq.tracking.set_trigger_source`), which a caller that changes
+    the mode of a system with a ramp set up runs after this.
+
     Parameters
     ----------
     sess : Session
@@ -130,14 +134,6 @@ def select(sess: Any, wanted: str) -> None:
     slot = sess.get('carrier.slot_number')
     log.log(LOG_USER, "System configured for %s timing.  Reconfiguring slot %s for %s timing.",
             current, slot, wanted)
-    # The flux ramp's trigger source is among what changes below: a ramp a
-    # previous session left running is stopped first, so it is not triggered
-    # from a source mid-change. The ramp is the tracking modality's, not this
-    # module's: this write and the trigger source move there with the
-    # modality's next step (cryodaq.tracking), which will set the source from
-    # the mode in force; until then whoever owns the ramp turns it on again.
-    sess.set('flux_ramp.enable', 0)
-
     bays = clock_bays(sess)
     # The clock chips' registers are written only while the chip is enabled.
     for bay in bays:
@@ -156,7 +152,6 @@ def select(sess: Any, wanted: str) -> None:
                     "no reference.", bay)
             for name, value in CLOCK_INPUT['ext_ref'].items():
                 sess.set(name.format(bay=bay), value)
-        sess.set('flux_ramp.start_mode', RAMP_INTERNAL)
         return
 
     for index, value in enumerate(CROSSBAR[wanted]):
@@ -172,7 +167,6 @@ def select(sess: Any, wanted: str) -> None:
     sess.set('timing.evr_channel[0].enable', True)
     sess.set('timing.evr_channel[0].dest_type', 'All')
     sess.set('timing.evr_trigger[0].enable', True)
-    sess.set('flux_ramp.start_mode', RAMP_TIMING)
     for bay in bays:
         for name, value in CLOCK_INPUT['external'].items():
             sess.set(name.format(bay=bay), value)

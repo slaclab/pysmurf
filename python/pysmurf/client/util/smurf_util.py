@@ -4900,8 +4900,12 @@ class SmurfUtilMixin(SmurfBase):
         Returns the current timing mode configuration, or None if the
         system is not in one of the three known configurations
         ``ext_ref``, ``backplane`` or ``fiber``; see
-        :func:`cryodaq.timing.mode`, which this forwards to. Offline
-        there is nothing to read, and None is returned.
+        :func:`cryodaq.timing.mode`, which this forwards to. The flux
+        ramp's trigger source is no part of the answer -- the timing mode
+        is the carrier's, the ramp's source the tracking modality's
+        (:func:`cryodaq.tracking.trigger_source`) -- but an error is
+        logged when the ramp is not triggered as the mode calls for.
+        Offline there is nothing to read, and None is returned.
 
         Returns
         -------
@@ -4917,14 +4921,21 @@ class SmurfUtilMixin(SmurfBase):
         if self.offline:
             self.log('OFFLINE: not reading the timing mode', self.LOG_INFO)
             return None
-        return cryodaq.timing.mode(self._session)
+        mode = cryodaq.timing.mode(self._session)
+        if mode is not None and \
+                cryodaq.tracking.trigger_source(self._session) != cryodaq.tracking.trigger_source_for(mode):
+            self.log(f'The flux ramp is not triggered as {mode} timing calls for; set_timing_mode sets both.',
+                     self.LOG_ERROR)
+        return mode
 
     def set_timing_mode(self, mode, write_log=False):
         r"""Sets timing mode.
 
         Configures the system to take its timing from ``ext_ref``,
         ``backplane`` or ``fiber``; see :func:`cryodaq.timing.select`,
-        which this forwards to. Offline there is nothing to write to, and
+        which this forwards to, then triggers the flux ramp from the mode
+        selected (:func:`cryodaq.tracking.set_trigger_source`), as this
+        method always did. Offline there is nothing to write to, and
         nothing is written.
 
         Args
@@ -4943,3 +4954,4 @@ class SmurfUtilMixin(SmurfBase):
             self.log(f'OFFLINE: not selecting the {mode} timing mode', self.LOG_INFO)
             return
         cryodaq.timing.select(self._session, mode)
+        cryodaq.tracking.set_trigger_source(self._session)

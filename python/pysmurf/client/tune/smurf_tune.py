@@ -3188,8 +3188,10 @@ class SmurfTuneMixin(SmurfBase):
         Set flux ramp sawtooth rate and amplitude.
 
         Forwards to :func:`cryodaq.tracking.set_flux_ramp` with this
-        configuration's flux ramp counter width. Offline there is nothing
-        to write to, and nothing is written.
+        configuration's flux ramp counter width and the trigger source the
+        ramp already has, which this leaves alone as it always did
+        (:func:`set_timing_mode` and :func:`set_ramp_start_mode` choose it).
+        Offline there is nothing to write to, and nothing is written.
 
         Flux ramp reset rate must integer divide 2.4MHz. E.g. you
         can't run with a 7kHz flux ramp rate.  If you ask for a flux
@@ -3233,7 +3235,8 @@ class SmurfTuneMixin(SmurfBase):
             return
         cryodaq.tracking.set_flux_ramp(self._session, reset_rate_khz, fraction_full_scale,
                                        counter_bits=self.num_flux_ramp_counter_bits,
-                                       df_range=df_range, band=band)
+                                       df_range=df_range, band=band,
+                                       trigger_source=cryodaq.tracking.trigger_source(self._session))
 
     def get_fraction_full_scale(self):
         """
