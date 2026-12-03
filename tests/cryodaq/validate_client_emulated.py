@@ -549,15 +549,16 @@ def check_a_recorded_configuration_is_read_back_from_the_server():
 
 
 def check_the_readouts_setup_writes_its_operating_state_to_real_registers():
-    """``cryodaq.setup`` over this tree: every value it writes lands, in the register's type, and reads back.
+    """``cryodaq.setup`` then the tracking modality's ``apply_config`` over this tree: every value written lands and reads back.
 
     The stand-in checks hold setup to its order and its decisions; this holds
     its writes to rogue, which takes a register's value only in the register's
     own type. The server reports itself configured (set from its side above),
     so the server's half is skipped as on a server started with ``--configure``
-    and the client's half runs: per-band values, tones off, the flux ramp, the
-    stream, the record. The per-band geometry the formulas read is the band
-    devices' own, so nothing is planted.
+    and the client's half runs: per-band values, tones off, the stream, then
+    the modality's configuration (the loop's registers, feedback off, the flux ramp),
+    the record. The per-band geometry the formulas read is the band devices'
+    own, so nothing is planted.
     """
     import tempfile
     from cryodaq import config
@@ -579,6 +580,7 @@ def check_the_readouts_setup_writes_its_operating_state_to_real_registers():
     try:
         assert SESSION.resolved_config() is None, 'a record was already on the server'
         assert cryodaq.setup(SESSION, resolved, payload_size=1024) is resolved
+        cryodaq.tracking.apply_config(SESSION, resolved)
         for b in bands:
             assert SESSION.get(f'band[{b}].lms.gain') == 7 and SESSION.get(f'band[{b}].trigger_reset_delay') == 60
             assert SESSION.get(f'band[{b}].feedback.gain') == 256

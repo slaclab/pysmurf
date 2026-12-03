@@ -6,11 +6,16 @@
 # Created    : 2026-11-30
 #-----------------------------------------------------------------------------
 # Description:
-#    The flux-ramp modality of a microwave-multiplexed readout, on the client
-#    side: the sawtooth that modulates every SQUID, set from a reset rate and
-#    an amplitude. The registers are the platform's; this computes the values
-#    they take and writes them, over a session, in the order the firmware
-#    wants them.
+#    The tracking modality of a microwave-multiplexed readout, on the client
+#    side. A tone is tracked by a feedback loop that runs on the demodulation
+#    of the flux-ramp response, so the ramp -- the sawtooth that modulates
+#    every SQUID -- the LMS demodulation and the loop are one modality, and a
+#    readout that does not track has no use for any of it. What it owns is
+#    here: the ramp set from a reset rate and an amplitude, the loop's
+#    per-band registers, and both from a resolved configuration
+#    (`apply_config`, which an application's setup runs after the readout's).
+#    The registers are the platform's; this computes the values they take and
+#    writes them, over a session, in the order the firmware wants them.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -21,13 +26,13 @@
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
 import math
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
-from cryodaq import timing
-from cryodaq._session import LOG_USER
+from cryodaq import config, timing
+from cryodaq._session import LOG_INFO, LOG_USER
 
-__all__ = ['set_flux_ramp', 'TIMING_RAMP_RATES_KHZ', 'HIGH_CYCLE', 'LOW_CYCLE', 'PULSE_WIDTH',
-           'DEBOUNCE_WIDTH']
+__all__ = ['apply_config', 'feedback_limit_register', 'set_flux_ramp', 'TIMING_RAMP_RATES_KHZ', 'HIGH_CYCLE',
+           'LOW_CYCLE', 'PULSE_WIDTH', 'DEBOUNCE_WIDTH']
 
 # The reset rates the timing system can trigger, in the order of its rate selector.
 TIMING_RAMP_RATES_KHZ = (15, 12, 10, 8, 6, 5, 4, 3, 2, 1)
@@ -39,6 +44,75 @@ PULSE_WIDTH = 64
 DEBOUNCE_WIDTH = 255
 RAMP_SLOPE = 0
 MODE_CONTROL = 0
+
+
+def feedback_limit_register(limit_khz: float, digitizer_mhz: float, n_subbands: int) -> int:
+    """The tracking feedback limit as the firmware's register value.
+
+    The register is a fraction of the subband bandwidth in UFix_16_16; a limit
+    above half the subband bandwidth is clamped there, since a larger
+    deviation would alias into the next subband.
+    """
+    subband_bandwidth_mhz = 2 * digitizer_mhz / n_subbands
+    limit_mhz = min(limit_khz / 1000., subband_bandwidth_mhz / 2)
+    return int(math.floor(limit_mhz / (subband_bandwidth_mhz / 2 ** 16.)))
+
+
+def apply_config(sess: Any, resolved: config.Resolved,
+                 bands: Optional[Mapping[int, Mapping[str, Any]]] = None) -> None:
+    """Apply a resolved configuration's share of the tracking modality: the loop's registers and the flux ramp.
+
+    Run after the readout's setup (``cryodaq.setup``) -- after the timing
+    reference in particular, since the ramp rate the timing system triggers
+    is programmed from the reference in force -- and before the record, as
+    :func:`pysmurf.setup` runs it. For every band in ``bands.<n>``: the
+    loop's registers from ``lms_gain``, ``trigger_reset_delay``,
+    ``feedback_enable``, ``feedback_gain``, ``feedback_limit_khz`` (converted
+    by `feedback_limit_register`) and ``feedback_polarity``, then the feedback
+    off on every channel. Then the flux ramp from ``tune.reset_rate_khz``,
+    ``tune.fraction_full_scale`` and ``flux_ramp.num_flux_ramp_counter_bits``
+    (`set_flux_ramp`, which turns the ramp off while it writes).
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration.
+    bands : mapping, optional
+        Band to ``{key: value}``: per-band values to write in place of the
+        configuration's, as ``cryodaq.setup`` takes them.
+    """
+    overrides = bands or {}
+    configured_bands = sorted(int(band) for band in resolved.values['bands'])
+    registers = (('lms_gain', 'band[{band}].lms.gain'),
+                 ('trigger_reset_delay', 'band[{band}].trigger_reset_delay'),
+                 ('feedback_enable', 'band[{band}].feedback.enable'),
+                 ('feedback_gain', 'band[{band}].feedback.gain'),
+                 ('feedback_limit_khz', 'band[{band}].feedback.limit'),
+                 ('feedback_polarity', 'band[{band}].feedback.polarity'))
+
+    def value(band: int, key: str) -> Any:
+        if band in overrides and key in overrides[band]:
+            return overrides[band][key]
+        return resolved.get(f'bands.{band}.{key}')
+
+    for band in configured_bands:
+        for key, name in registers:
+            v = value(band, key)
+            if key == 'feedback_limit_khz':
+                v = feedback_limit_register(v, sess.get(f'band[{band}].digitizer_rate_mhz'),
+                                            sess.get(f'band[{band}].n_subbands'))
+            sess.set(name.format(band=band), v)
+    sess.log.log(LOG_INFO, "Turning off feedback")
+    for band in configured_bands:
+        sess.set(f'band[{band}].feedback.enable_array', [0] * int(sess.get(f'band[{band}].n_channels')))
+    # An amplitude an operation measured since reaches here through the record
+    # (``Session.record_measured``), laid over the file at the next load, not
+    # as a value held on an instance.
+    set_flux_ramp(sess, resolved.get('tune.reset_rate_khz'), resolved.get('tune.fraction_full_scale'),
+                  counter_bits=resolved.get('flux_ramp.num_flux_ramp_counter_bits'),
+                  band=configured_bands[0])
 
 
 def set_flux_ramp(sess: Any, reset_rate_khz: float, fraction_full_scale: float, *,

@@ -632,10 +632,11 @@ def check_a_refused_reattach_closes_the_session_it_opened():
 
 def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
     # pysmurf.setup is the readout's setup without its record, then the
-    # detector biases zeroed, then the record, which carries the server's
-    # pysmurf version and the configuration file; a part that fails leaves no
-    # record. The parts are stood in; their own checks are in
-    # check_client_setup.py.
+    # tracking modality's configuration (the loop's registers and the flux
+    # ramp), then the detector biases zeroed, then the record, which carries
+    # the server's pysmurf version and the configuration file; a part that
+    # fails leaves no record. The three parts are stood in; their own checks
+    # are in check_client_setup.py.
     import logging
     import pysmurf
     from pysmurf import _setup as app_setup
@@ -658,14 +659,15 @@ def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
         seen.update(kw, resolved=resolved)
         order.append('readout')
         return resolved
-    saved = (app_setup.cryodaq.setup, app_setup.bias.detectors_off)
+    saved = (app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off)
     app_setup.cryodaq.setup = readout
+    app_setup.cryodaq.tracking.apply_config = lambda sess, resolved, bands=None: order.append(('tracking', resolved, bands))
     app_setup.bias.detectors_off = lambda sess, resolved: order.append(('biases', resolved))
     try:
         out = pysmurf.setup(Sess(), 'resolved', bands={4: {'band_delay_us': 8.8}}, force=True, payload_size=1024,
                             config_file='site.yaml')
         assert out == 'resolved' and seen['resolved'] == 'resolved'
-        assert order == ['readout', ('biases', 'resolved'),
+        assert order == ['readout', ('tracking', 'resolved', {4: {'band_delay_us': 8.8}}), ('biases', 'resolved'),
                          ('record', 'resolved', {'pysmurf_version': 'v-server', 'config_file': 'site.yaml'})], order
         assert seen['record'] is False, 'the readout\'s setup must not record; the application does once its own parts have run'
         assert (seen['bands'], seen['force'], seen['payload_size']) == ({4: {'band_delay_us': 8.8}}, True, 1024)
@@ -684,9 +686,9 @@ def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
             pass
         else:
             raise AssertionError('the failure was swallowed')
-        assert order == ['readout'], f'a failed part left a record: {order}'
+        assert order == ['readout', ('tracking', 'resolved', None)], f'a failed part left a record: {order}'
     finally:
-        app_setup.cryodaq.setup, app_setup.bias.detectors_off = saved
+        app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off = saved
 
 
 def check_setup_resumes_hardware_logging_whatever_happens():

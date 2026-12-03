@@ -342,9 +342,9 @@ class SmurfControl(SmurfCommandMixin,
         processor's payload size and channel mask set, the TES biases
         zeroed, the cryostat card's amplifier defaults where a card is
         present, and the timing reference selected. What runs is
-        :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup` and the
-        detector biases -- given this client's live per-band values, then
-        this client's cryostat card
+        :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup`, the
+        tracking modality's configuration and the detector biases -- given
+        this client's live per-band values, then this client's cryostat card
         defaults; this method turns the outcome into the ``bool`` callers
         expect, and pauses hardware logging around it.
 
