@@ -2914,18 +2914,25 @@ class SmurfUtilMixin(SmurfBase):
         r"""Sets all TES bias groups to zero volts.
 
         Forwards to :func:`pysmurf.bias.detectors_off` with this client's
-        configuration.
+        configuration. Offline there is nothing to write to, and nothing is
+        written.
 
         Args
         ----
         \**kwargs
-            Kept for callers that pass them; nothing reads them.
+            Kept for callers that pass them; nothing reads them. In
+            particular ``do_enable`` no longer enables the DACs on the way
+            (:func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_rtm_slow_dac_enable_array`
+            does that) and ``execute`` no longer withholds the write.
 
         See Also
         --------
         :func:`set_tes_bias_bipolar_array` : Set individual group voltages.
         :func:`all_off` : Turn off biases, tones, and flux ramp.
         """
+        if self.offline:
+            self.log('OFFLINE: not turning off the TES biases', self.LOG_INFO)
+            return
         pysmurf.bias.detectors_off(self._session, self.config)
 
     def get_tes_bias_bipolar(self, bias_group, return_raw=False, **kwargs):
@@ -4893,7 +4900,8 @@ class SmurfUtilMixin(SmurfBase):
         Returns the current timing mode configuration, or None if the
         system is not in one of the three known configurations
         ``ext_ref``, ``backplane`` or ``fiber``; see
-        :func:`cryodaq.timing.mode`, which this forwards to.
+        :func:`cryodaq.timing.mode`, which this forwards to. Offline
+        there is nothing to read, and None is returned.
 
         Returns
         -------
@@ -4906,6 +4914,9 @@ class SmurfUtilMixin(SmurfBase):
         --------
         :func:`set_timing_mode` : Can be used to set the timing mode.
         """
+        if self.offline:
+            self.log('OFFLINE: not reading the timing mode', self.LOG_INFO)
+            return None
         return cryodaq.timing.mode(self._session)
 
     def set_timing_mode(self, mode, write_log=False):
@@ -4913,7 +4924,8 @@ class SmurfUtilMixin(SmurfBase):
 
         Configures the system to take its timing from ``ext_ref``,
         ``backplane`` or ``fiber``; see :func:`cryodaq.timing.select`,
-        which this forwards to.
+        which this forwards to. Offline there is nothing to write to, and
+        nothing is written.
 
         Args
         ----
@@ -4927,4 +4939,7 @@ class SmurfUtilMixin(SmurfBase):
         --------
         :func:`get_timing_mode` : Can be used to read the timing mode.
         """
+        if self.offline:
+            self.log(f'OFFLINE: not selecting the {mode} timing mode', self.LOG_INFO)
+            return
         cryodaq.timing.select(self._session, mode)

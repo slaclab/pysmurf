@@ -38,6 +38,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import types
 import tempfile
 import warnings
 
@@ -753,6 +754,72 @@ def check_setup_resumes_hardware_logging_whatever_happens():
         assert calls == ['pause', 'card', 'resume'], calls
     finally:
         smurf_control.pysmurf.setup = saved
+
+
+def check_an_offline_client_s_forwarders_reach_no_toolkit():
+    # The toolkit knows no offline mode: a function over a session needs one.
+    # The legacy client's offline mode is the shim's alone, so every method
+    # that forwards to the toolkit does nothing offline -- as the register
+    # accessors always did -- and reaches the toolkit once when online. The
+    # set of forwarders is measured from the shim's source -- every method
+    # that hands the session to a function -- so a new one arrives here or
+    # fails this check. Two hand it over outside offline use: setup(), and
+    # the server-side configuration that is a step of it.
+    import cryodaq
+    import pysmurf.bias
+    from pysmurf.client.base.smurf_control import SmurfControl
+
+    forwarders = set()
+    for path in sorted((REPO / 'python' / 'pysmurf' / 'client').rglob('*.py')):
+        enclosing = None
+        for line in path.read_text().splitlines():
+            m = re.match(r'\s+def (\w+)\(', line)
+            if m:
+                enclosing = m.group(1)
+            if re.search(r'(?<![\w.])self\._session\s*[,)]', line):
+                forwarders.add(enclosing)
+    online_only = {'setup', 'set_defaults_pv'}
+    covered = {'set_tes_bias_off', 'flux_ramp_setup', 'set_timing_mode', 'get_timing_mode'}
+    assert forwarders == covered | online_only, \
+        f'forwarders this check does not know: {sorted(forwarders ^ (covered | online_only))}'
+
+    reached = []
+    stand_ins = {
+        (cryodaq.tracking, 'set_flux_ramp'): lambda sess, *a, **k: reached.append(('set_flux_ramp', sess)),
+        (cryodaq.timing, 'mode'): lambda sess: reached.append(('mode', sess)) or 'fiber',
+        (cryodaq.timing, 'select'): lambda sess, mode: reached.append(('select', sess)),
+        (pysmurf.bias, 'detectors_off'): lambda sess, resolved: reached.append(('detectors_off', sess)),
+    }
+    saved = {k: getattr(*k) for k in stand_ins}
+
+    def client(offline):
+        S = SmurfControl.__new__(SmurfControl)
+        S.log = lambda *a, **k: None
+        S.offline = offline
+        S._session = None if offline else object()
+        S.config = None if offline else object()
+        S._value = lambda section, key: 20          # num_flux_ramp_counter_bits
+        S.pub = types.SimpleNamespace(_action=None, _action_ts=None)
+        return S
+
+    def run(S):
+        S.set_tes_bias_off(execute=False, do_enable=True)
+        S.flux_ramp_setup(4, 0.5)
+        S.set_timing_mode('fiber')
+        return S.get_timing_mode()
+
+    for (mod, name), fn in stand_ins.items():
+        setattr(mod, name, fn)
+    try:
+        assert run(client(True)) is None
+        assert reached == [], f'an offline client reached the toolkit: {reached}'
+        S = client(False)
+        assert run(S) == 'fiber'
+        assert [name for name, _ in reached] == ['detectors_off', 'set_flux_ramp', 'select', 'mode'], reached
+        assert all(sess is S._session for _, sess in reached), 'a forwarder passed something other than the session'
+    finally:
+        for (mod, name), fn in saved.items():
+            setattr(mod, name, fn)
 
 
 def check_a_write_into_a_per_band_property_persists():
