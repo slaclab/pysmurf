@@ -29,7 +29,7 @@
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
 import math
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 from cryodaq import config, timing
 from cryodaq._session import LOG_INFO, LOG_USER
@@ -69,8 +69,7 @@ def feedback_limit_register(limit_khz: float, digitizer_mhz: float, n_subbands: 
     return int(math.floor(limit_mhz / (subband_bandwidth_mhz / 2 ** 16.)))
 
 
-def apply_config(sess: Any, resolved: config.Resolved,
-                 bands: Optional[Mapping[int, Mapping[str, Any]]] = None) -> None:
+def apply_config(sess: Any, resolved: config.Resolved) -> None:
     """Apply a resolved configuration's share of the tracking modality: the loop's registers and the flux ramp.
 
     Run after the readout's setup (``cryodaq.setup``) -- after the timing
@@ -90,12 +89,8 @@ def apply_config(sess: Any, resolved: config.Resolved,
     sess : Session
         The system.
     resolved : Resolved
-        The configuration.
-    bands : mapping, optional
-        Band to ``{key: value}``: per-band values to write in place of the
-        configuration's, as ``cryodaq.setup`` takes them.
+        The configuration: the one input, as ``cryodaq.setup`` takes it.
     """
-    overrides = bands or {}
     configured_bands = sorted(int(band) for band in resolved.values['bands'])
     registers = (('lms_gain', 'band[{band}].lms.gain'),
                  ('trigger_reset_delay', 'band[{band}].trigger_reset_delay'),
@@ -105,8 +100,6 @@ def apply_config(sess: Any, resolved: config.Resolved,
                  ('feedback_polarity', 'band[{band}].feedback.polarity'))
 
     def value(band: int, key: str) -> Any:
-        if band in overrides and key in overrides[band]:
-            return overrides[band][key]
         return resolved.get(f'bands.{band}.{key}')
 
     for band in configured_bands:

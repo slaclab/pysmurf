@@ -1523,7 +1523,7 @@ def check_the_application_client_configures_through_the_server():
     layer load and the link check are stood in on the server, as in the
     procedure's own check; the cryocard steps skip as they do with no card.
     What is asserted is the client's end: ``setup()`` returns True, the
-    witnessed ramp period and this client's per-band values are on the
+    witnessed ramp period and the configuration's per-band values are on the
     tree, the record is on the server, and a procedure the server fails is
     a False with the failure named. Built in a child interpreter, as the
     refusal check is, and for the same reasons.
@@ -1564,7 +1564,7 @@ def check_the_application_client_configures_through_the_server():
         assert done.returncode == 0 and len(lines) == 7, \
             f"the client child exited {done.returncode}: {done.stdout[-600:]!r} {done.stderr[-800:]!r}"
         assert lines['SETUP'] == 'True', f"setup() returned {lines['SETUP']}: {done.stdout[-600:]!r}"
-        # The client's per-band values are on the tree: register, configured, in pairs.
+        # The configuration's per-band values are on the tree: register, configured, in pairs.
         band = lines['BAND'].split()
         assert band[1] == band[2] and band[3] == band[4] and float(band[5]) == float(band[6]), lines['BAND']
         assert lines['RAMP'].split() == ['76799', '1', '1'], lines['RAMP']

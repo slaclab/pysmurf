@@ -152,7 +152,7 @@ class Session:
 def with_tracking(sess, resolved, **kwargs):
     """``cryodaq.setup`` then the tracking modality's configuration, as ``pysmurf.setup`` runs them."""
     out = cryodaq.setup(sess, resolved, **kwargs)
-    tracking.apply_config(sess, resolved, kwargs.get('bands'))
+    tracking.apply_config(sess, resolved)
     return out
 
 
@@ -263,14 +263,6 @@ def check_a_per_band_value_is_written_only_where_the_configuration_names_one():
     sess = Session(values=GEOMETRY)
     cryodaq.setup(sess, named)
     assert sess.written(f'band[{BAND}].dsp.iq_swap_out') == [1] and sess.written(f'band[{BAND}].dsp.iq_swap_in') == []
-
-    # A value a caller supplies in place of the configuration's is what is
-    # written; the record is the configuration.
-    sess = Session(values=GEOMETRY)
-    cfg = resolved()
-    assert cryodaq.setup(sess, cfg, bands={BAND: {'band_delay_us': 8.8}}) is cfg
-    assert sess.written(f'band[{BAND}].delay_us') == [8.8]
-    assert sess.records[0][0] is cfg and sess.records[0][0].values['bands'][str(BAND)]['band_delay_us'] == 2.4
 
     # A resolution read back from a record -- through JSON -- sets the system
     # up as the file's did: the same writes, the attenuators the band number

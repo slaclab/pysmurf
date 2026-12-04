@@ -336,17 +336,23 @@ class SmurfControl(SmurfCommandMixin,
 
         Runs the server's configuration procedure -- the register layers
         loaded and the converter links checked -- then brings the rest of
-        the system to its operating state: this client's per-band values
-        written over the layers' defaults, the triggers routed, the tones
+        the system to its operating state: the configuration's per-band
+        values written over the layers' defaults, the triggers routed, the tones
         off, the flux ramp set up, the data stream turned on, the data
         processor's payload size and channel mask set, the TES biases
         zeroed, the cryostat card's amplifier defaults where a card is
         present, and the timing reference selected. What runs is
         :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup`, the
-        tracking modality's configuration and the detector biases -- given
-        this client's live per-band values, then this client's cryostat card
+        tracking modality's configuration and the detector biases -- on
+        this client's configuration, then this client's cryostat card
         defaults; this method turns the outcome into the ``bool`` callers
         expect, and pauses hardware logging around it.
+
+        The configuration is what is written: a per-band property edited on
+        this instance (``S.band_delay_us[0] = 8.8``) is not. A value an
+        operation measured travels in the server's record
+        (``_record_measured``), which a client loads over its file with
+        ``measured_from=``.
 
         If system configuration fails, returns `False`, otherwise
         returns `True`. A failure is reported by the server with the name of
@@ -393,16 +399,13 @@ class SmurfControl(SmurfCommandMixin,
                      (self.LOG_USER))
             self.pause_hardware_logging()
         try:
-            # The per-band values are the live tables, not the file's: a caller
-            # may have changed one since (a delay it measured). The record is
-            # the file's resolution either way. The flux ramp amplitude is the
-            # configuration's: the old setup() wrote the instance's live value,
-            # which tracking_setup() moves; setup applies the configuration,
-            # and a measured amplitude has the record to travel in.
+            # The configuration is written, not the instance's live tables:
+            # the old setup() wrote those (a delay a caller had set, the flux
+            # ramp amplitude tracking_setup() moves); setup applies the
+            # configuration, and a measured value has the record to travel in.
             pysmurf.setup(
-                self._session, self.config, bands=self._per_band_values(),
-                force=force_configure, payload_size=payload_size,
-                config_file=self._cfg_file)
+                self._session, self.config, force=force_configure,
+                payload_size=payload_size, config_file=self._cfg_file)
             # The cryostat card is the platform's; until it is offered as a
             # capability, its defaults are this client's, applied once the
             # system is set up.
@@ -419,12 +422,6 @@ class SmurfControl(SmurfCommandMixin,
             if self._hardware_logging_thread is not None:
                 self.log('Resuming hardware logging.', self.LOG_USER)
                 self.resume_hardware_logging()
-
-    def _per_band_values(self):
-        """The per-band tables as band -> {key: value}, as they stand now."""
-        return {band: {key: table[band] for key, table in self._per_band_tables.items()
-                       if band in table}
-                for band in self._bands}
 
     def _cryocard_defaults(self):
         """Read the cryostat card's temperature and bias its amplifier gates, where there is one.
