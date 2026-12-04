@@ -18,7 +18,7 @@ import logging
 
 import cryodaq
 import pysmurf
-from pysmurf.client.command.cryo_card import CryoCard
+from pysmurf.cryocard import CryoCard
 from pysmurf.client.util.pub import Publisher
 from .logger import SmurfLogger, SmurfLogHandler
 

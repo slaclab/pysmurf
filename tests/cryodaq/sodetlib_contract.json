@@ -1,5 +1,5 @@
 {
-  "description": "The methods sodetlib calls on a SmurfControl, frozen so that a change to this client cannot remove one without the removal being a decision. Generated from a measurement of sodetlib at the commit named below; regenerate only when sodetlib's own use changes, and say why in the commit message. `properties` are the configuration properties sodetlib reads as attributes (`S.R_sh`, `S.bands`), public or through the private field; `property_shapes` the array shapes its indexing depends on.",
+  "description": "The methods sodetlib calls on a SmurfControl, frozen so that a change to this client cannot remove one without the removal being a decision. Generated from a measurement of sodetlib at the commit named below; regenerate only when sodetlib's own use changes, and say why in the commit message. `properties` are the configuration properties sodetlib reads as attributes (`S.R_sh`, `S.bands`), public or through the private field; `property_shapes` the array shapes its indexing depends on. 'imports' freezes the pysmurf module paths sodetlib imports names from (`from <module> import <name>`), which the name lists cannot see: a module moved or renamed here breaks sodetlib at import.",
   "sodetlib_commit": "04cfa27",
   "public": [
     "flux_ramp_off",
@@ -123,5 +123,10 @@
     "cryo_root": "A register path prefix, reached only through _cryo_root.",
     "channel_root": "A register path prefix, reached only through _channel_root.",
     "rtm_cryo_det_root": "A register path prefix, reached only through rtm_spi_max_root."
+  },
+  "imports": {
+    "pysmurf.client.util.pub": [
+      "set_action"
+    ]
   }
 }

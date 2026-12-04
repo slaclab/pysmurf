@@ -28,6 +28,11 @@ setup
 .. automodule:: pysmurf._setup
     :members: setup
 
+cryocard
+--------
+.. automodule:: pysmurf.cryocard
+    :members:
+
 bias
 ----
 .. automodule:: pysmurf.bias
