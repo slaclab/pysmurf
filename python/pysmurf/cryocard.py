@@ -1,10 +1,19 @@
 #!/usr/bin/env python
 #-----------------------------------------------------------------------------
-# Title      : pysmurf command module - CryoCard class
+# Title      : pysmurf Cryostat Card
 #-----------------------------------------------------------------------------
-# File       : pysmurf/command/cryo_card.py
+# File       : cryocard.py
 # Created    : 2018-09-21
 # Author     : Joe Frisch
+#-----------------------------------------------------------------------------
+# Description:
+#    The cryostat card's protocol: the card is driven through its PIC's
+#    mailbox on the RTM, a pair of registers written with a command word and
+#    read for the reply. `CryoCard` takes the two resolved nodes and knows the
+#    card's addresses -- firmware version, relays, temperature, power-supply
+#    enables, optical transmitters -- for the C02 and C04 revisions. Where the
+#    mailbox lives is the platform's; what is said over it is here.
+#    Moved from pysmurf.client.command.cryo_card.
 #-----------------------------------------------------------------------------
 # This file is part of the pysmurf software package. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -19,7 +28,7 @@ import os
 
 import numpy as np
 
-from ..base.logger import SmurfLogger
+from pysmurf.client.base.logger import SmurfLogger
 
 def write_csv(filename, header, line):
     should_write_header = os.path.exists(filename)

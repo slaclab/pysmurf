@@ -131,6 +131,40 @@ def check_the_client_offers_every_public_name_sodetlib_calls():
         f'say why: ' + ', '.join(missing[:8]))
 
 
+def check_the_module_paths_sodetlib_imports_from_still_bind_the_names():
+    """``from <module> import <name>`` in sodetlib still finds the module here, and the name in it.
+
+    The name lists freeze what ``S.<name>`` offers; a module path is a different
+    contract -- a ``from pysmurf.<module> import <name>`` in sodetlib breaks at
+    import when the module moves, whatever ``S`` offers. Read
+    statically, so the check runs where pysmurf's dependencies are not
+    installed: the module's file must exist under ``python/`` and bind the name
+    by a def, a class, an assignment or an import.
+    """
+    frozen = contract().get('imports') or {}
+    assert frozen, f'{CONTRACT} freezes no import paths'
+    missing = []
+    for module, names in frozen.items():
+        parts = module.split('.')
+        candidates = (REPO / 'python' / pathlib.Path(*parts).with_suffix('.py'),
+                      REPO / 'python' / pathlib.Path(*parts) / '__init__.py')
+        path = next((p for p in candidates if p.exists()), None)
+        if path is None:
+            missing.extend(f'{module} (no module)' for _ in names)
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+        bound = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, ast.Assign):
+                bound.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                bound.update((alias.asname or alias.name).split('.')[0] for alias in node.names)
+        missing.extend(f'{module}:{name}' for name in names if name not in bound)
+    assert not missing, f"sodetlib imports these from pysmurf and they are gone: {missing}"
+
+
 def check_the_private_names_sodetlib_reaches_are_still_there():
     """The private surface too, with a weaker promise.
 
@@ -281,6 +315,19 @@ def selftest():
             write(bad)
             expect_failure('a frozen configuration property the mixin lacks is caught',
                            check_the_configuration_properties_sodetlib_reads_are_properties)
+
+            # A module path sodetlib imports from that is gone, or a name it imports
+            # that the module no longer binds, must each fail.
+            bad = json.loads(json.dumps(real))
+            bad['imports'] = {'pysmurf.client.command.never_a_module': ['cmd_make']}
+            write(bad)
+            expect_failure('a frozen import path with no module behind it is caught',
+                           check_the_module_paths_sodetlib_imports_from_still_bind_the_names)
+            bad = json.loads(json.dumps(real))
+            bad['imports'] = {'pysmurf.client.util.pub': ['set_action', 'never_a_name']}
+            write(bad)
+            expect_failure('a frozen import name the module does not bind is caught',
+                           check_the_module_paths_sodetlib_imports_from_still_bind_the_names)
 
             # A contract with almost nothing in it must fail rather than pass easily.
             bad = json.loads(json.dumps(real))
