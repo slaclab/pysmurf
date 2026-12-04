@@ -152,8 +152,11 @@ EXPECTED_BANDS = tuple(range(8))
 # How long a child interpreter that opened a session gets to be gone. Generous
 # on purpose: connecting to this tree takes about a second and the close at exit
 # waits on the monitor thread, so anything near this bound is a hang and not a
-# slow machine.
+# slow machine. The children run `EXIT_WAVE` at a time -- a wave sized so that
+# it costs about what one child costs on an otherwise idle machine -- and the
+# bound is per wave, from its launch.
 EXIT_DEADLINE_S = 30
+EXIT_WAVE = 8
 
 # How long a child interpreter that builds the SMuRF client against three servers
 # gets: each connect takes a few seconds; this bounds a hang.
@@ -1345,10 +1348,13 @@ def check_the_server_reports_the_bays_it_was_built_with():
         reported = list(ROOT.getNode(f'{platform.STATUS_DEVICE_PATH}.EnabledBays').get())
         assert reported == [0, 1], f"both quads are on the tree; reported {reported}"
         return
+    # No operations on this root: what is read is the status device, and a
+    # started tree carrying the operations' large arrays takes half a minute
+    # to stop while rogue renders them.
     root = pysmurf.core.server.compose(
         transport=cryodaq.server.emulation(pysmurf.core.emulators.StreamDataSource()),
         platform_name=EXPECTED_PLATFORM[PLATFORM], server_port=free_port(), polling=False,
-        support=firmware_support(), top_level_options=dict(disableBay1=True))
+        support=firmware_support(), top_level_options=dict(disableBay1=True), providers=())
     expected = [0] if EXPECTED_FRONT_END[PLATFORM] else []
     with root:
         reported = list(root.getNode(f'{platform.STATUS_DEVICE_PATH}.EnabledBays').get())
@@ -1386,6 +1392,18 @@ def check_the_application_server_has_its_capture_receivers_by_default():
         without.release()
 
 
+_CLIENT_PROBE = None
+
+
+def client_import_probe():
+    """Whether ``pysmurf.client`` imports in a child interpreter: probed once per run, kept for every check that asks."""
+    global _CLIENT_PROBE
+    if _CLIENT_PROBE is None:
+        _CLIENT_PROBE = subprocess.run([sys.executable, '-c', 'import pysmurf.client'],
+                                       capture_output=True, text=True)
+    return _CLIENT_PROBE
+
+
 def check_the_application_client_refuses_a_server_without_its_application():
     """``SmurfControl`` connects to a server pysmurf composed and refuses one it did not.
 
@@ -1403,7 +1421,7 @@ def check_the_application_client_refuses_a_server_without_its_application():
     ``SmurfControl`` writes logs and reads its cfg, which this harness does not
     want in its own process -- and the verdicts come back on its stdout.
     """
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         # The SMuRF client needs its own dependencies (schema, matplotlib ...)
         # beside rogue; an interpreter without them cannot build one.
@@ -1529,7 +1547,7 @@ def check_the_application_client_configures_through_the_server():
     refusal check is, and for the same reasons.
     """
     from cryodaq.server import _setup
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         raise Skipped("pysmurf.client does not import in this interpreter: "
                       f"{probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else 'no detail'}")
@@ -1602,7 +1620,7 @@ def check_a_measured_value_reaches_a_reattaching_client_and_setup_clears_it():
     """
     import json
     from cryodaq.server import _setup
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         raise Skipped("pysmurf.client does not import in this interpreter")
     cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'cfg_files', 'b33',
@@ -1733,30 +1751,42 @@ def check_a_session_left_open_still_lets_the_interpreter_exit():
     exit code says otherwise. Neither can be checked in this process, what is
     being checked being an exit: a child opens a session, returns without closing
     it, and has to be gone, and gone cleanly, before the deadline. The abort is
-    intermittent, so the child runs ``EXIT_TRIALS`` times and every exit counts.
+    intermittent, so the child runs ``EXIT_TRIALS`` times and every exit counts;
+    the children run ``EXIT_WAVE`` at a time, each wave given the deadline.
     """
     for kwargs in ({}, {'monitor': False}):
         source = ('import cryodaq\n'
                   f"session = cryodaq.connect({ENDPOINT!r}, **{kwargs!r})\n"
                   "print(session.pmap.name)\n")
         exits = {}
-        for _ in range(EXIT_TRIALS):
+        for wave in range(0, EXIT_TRIALS, EXIT_WAVE):
+            children = [subprocess.Popen([sys.executable, '-c', source], text=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        for _ in range(min(EXIT_WAVE, EXIT_TRIALS - wave))]
+            deadline = time.monotonic() + EXIT_DEADLINE_S
             try:
-                done = subprocess.run([sys.executable, '-c', source], text=True,
-                                      timeout=EXIT_DEADLINE_S, capture_output=True)
-            except subprocess.TimeoutExpired:
-                raise AssertionError(
-                    f"a child that connected with {kwargs or 'the defaults'} and never "
-                    f"closed was still running after {EXIT_DEADLINE_S}s: an unclosed "
-                    "session holds the interpreter open") from None
-            exits[done.returncode] = exits.get(done.returncode, 0) + 1
-            assert EXPECTED_PLATFORM[PLATFORM] in done.stdout, \
-                f"the child never connected: {done.stdout.strip()!r} {done.stderr.strip()[-200:]}"
+                for child in children:
+                    try:
+                        out, err = child.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        raise AssertionError(
+                            f"a child that connected with {kwargs or 'the defaults'} and never "
+                            f"closed was still running after {EXIT_DEADLINE_S}s: an unclosed "
+                            "session holds the interpreter open") from None
+                    exits[child.returncode] = exits.get(child.returncode, 0) + 1
+                    assert EXPECTED_PLATFORM[PLATFORM] in out, \
+                        f"the child never connected: {out.strip()!r} {err.strip()[-200:]}"
+            finally:
+                # Whatever ended the wave early leaves no child of it behind.
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
         assert exits == {0: EXIT_TRIALS}, (
             f"with {kwargs or 'the defaults'}, {EXIT_TRIALS} children that never closed "
             f"exited {exits}: a non-zero exit after a clean run is the client being torn "
             f"down by its destructors rather than stopped (last stderr: "
-            f"{done.stderr.strip()[-200:]!r})")
+            f"{err.strip()[-200:]!r})")
 
 
 def check_the_configuration_procedure_ends_on_this_platform():
