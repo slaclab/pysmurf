@@ -211,8 +211,7 @@ def _run_server_procedure(sess: Any, *, timeout: float = CONFIGURE_TIMEOUT_S, po
         raise SetupError(f"the server's configuration procedure failed: {sess.get('ops.setup.message')}")
 
 
-def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
-          force: bool = False, payload_size: int = 2048, timeout: float = CONFIGURE_TIMEOUT_S,
+def setup(sess: Any, resolved: config.Resolved, *, force: bool = False, payload_size: int = 2048, timeout: float = CONFIGURE_TIMEOUT_S,
           record: bool = True, extra: Optional[Mapping[str, Any]] = None) -> config.Resolved:
     """Set the system up: the server's procedure, then the operating state, then the record.
 
@@ -230,10 +229,6 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
         The configuration: what is written, and what is recorded. The keys read
         are `CONFIGURATION_KEYS`; the application's other sections travel with
         it into the record untouched.
-    bands : mapping, optional
-        Band to ``{key: value}``: per-band values to write in place of the
-        configuration's, for a caller that has changed one since -- a delay
-        it measured. The record is the configuration, not these.
     force : bool, optional
         Set up again a system a setup has already configured, and make the
         server load its register layers again when it already has.
@@ -299,11 +294,10 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
 
     configure_server(sess, force=force, timeout=timeout)
 
-    overrides = bands or {}
-
+    # The configuration is the one input: a value an operation measured since
+    # it was written reaches here through the record (``Session.record_measured``,
+    # laid over the file at the next load), not as a value held on an instance.
     def value(band: int, key: str) -> Any:
-        if band in overrides and key in overrides[band]:
-            return overrides[band][key]
         return resolved.get(f'bands.{band}.{key}')
 
     # This site's per-band values, written over what the layers left.

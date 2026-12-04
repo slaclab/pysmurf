@@ -30,15 +30,14 @@
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
 """Set a SMuRF system up for detector readout: the readout's setup, the tracking modality's, the application's."""
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 import cryodaq
 from cryodaq import config
 from pysmurf import bias
 
 
-def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, Mapping[str, Any]]] = None,
-          force: bool = False, payload_size: int = 2048, timeout: float = cryodaq.CONFIGURE_TIMEOUT_S,
+def setup(sess: Any, resolved: config.Resolved, *, force: bool = False, payload_size: int = 2048, timeout: float = cryodaq.CONFIGURE_TIMEOUT_S,
           config_file: Optional[str] = None) -> config.Resolved:
     """Set the system up for detector readout, and record the configuration.
 
@@ -63,10 +62,9 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     sess : Session
         The system.
     resolved : Resolved
-        The configuration: what is written, and what is recorded.
-    bands : mapping, optional
-        Band to ``{key: value}``: per-band values to write in place of the
-        configuration's, as :func:`cryodaq.setup` and the modality take them.
+        The configuration: what is written, and what is recorded. It is the
+        one input; a value an operation measured since travels in the record
+        (``Session.record_measured``), laid over the file at the next load.
     force : bool, optional
         Set up again a system a setup has already configured.
     payload_size : int, optional
@@ -86,9 +84,8 @@ def setup(sess: Any, resolved: config.Resolved, *, bands: Optional[Mapping[int, 
     cryodaq.SetupError
         Refused or failed, as :func:`cryodaq.setup` raises it.
     """
-    cryodaq.setup(sess, resolved, bands=bands, force=force, payload_size=payload_size, timeout=timeout,
-                  record=False)
-    cryodaq.tracking.apply_config(sess, resolved, bands)
+    cryodaq.setup(sess, resolved, force=force, payload_size=payload_size, timeout=timeout, record=False)
+    cryodaq.tracking.apply_config(sess, resolved)
     bias.detectors_off(sess, resolved)
     # The server's version is what the record names: it is the server that
     # applied the configuration, and the client may be another release.

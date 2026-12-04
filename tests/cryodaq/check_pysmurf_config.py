@@ -662,16 +662,16 @@ def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
         return resolved
     saved = (app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off)
     app_setup.cryodaq.setup = readout
-    app_setup.cryodaq.tracking.apply_config = lambda sess, resolved, bands=None: order.append(('tracking', resolved, bands))
+    app_setup.cryodaq.tracking.apply_config = lambda sess, resolved: order.append(('tracking', resolved))
     app_setup.bias.detectors_off = lambda sess, resolved: order.append(('biases', resolved))
     try:
-        out = pysmurf.setup(Sess(), 'resolved', bands={4: {'band_delay_us': 8.8}}, force=True, payload_size=1024,
-                            config_file='site.yaml')
+        out = pysmurf.setup(Sess(), 'resolved', force=True, payload_size=1024, config_file='site.yaml')
         assert out == 'resolved' and seen['resolved'] == 'resolved'
-        assert order == ['readout', ('tracking', 'resolved', {4: {'band_delay_us': 8.8}}), ('biases', 'resolved'),
+        assert order == ['readout', ('tracking', 'resolved'), ('biases', 'resolved'),
                          ('record', 'resolved', {'pysmurf_version': 'v-server', 'config_file': 'site.yaml'})], order
         assert seen['record'] is False, 'the readout\'s setup must not record; the application does once its own parts have run'
-        assert (seen['bands'], seen['force'], seen['payload_size']) == ({4: {'band_delay_us': 8.8}}, True, 1024)
+        assert (seen['force'], seen['payload_size']) == (True, 1024)
+        assert 'bands' not in seen, 'the configuration is the one input; nothing is written in place of its values'
         assert seen['timeout'] == app_setup.cryodaq.CONFIGURE_TIMEOUT_S
 
         class Boom(Exception):
@@ -687,17 +687,17 @@ def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
             pass
         else:
             raise AssertionError('the failure was swallowed')
-        assert order == ['readout', ('tracking', 'resolved', None)], f'a failed part left a record: {order}'
+        assert order == ['readout', ('tracking', 'resolved')], f'a failed part left a record: {order}'
     finally:
         app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off = saved
 
 
 def check_setup_resumes_hardware_logging_whatever_happens():
     # SmurfControl.setup() is the shim over pysmurf.setup: it hands over its
-    # live per-band values (not the flux ramp amplitude: the old setup() wrote
-    # the instance's `_fraction_full_scale`, which tracking_setup() moves; the
-    # configuration's is written now, and a measured one travels in the
-    # record) and its configuration file, runs its cryostat card defaults
+    # configuration and its configuration file -- not its live per-band tables
+    # or the flux ramp amplitude the old setup() wrote from the instance; the
+    # configuration is written, and a measured value travels in the record --
+    # runs its cryostat card defaults
     # after a setup that ran, turns a SetupError into False and anything
     # recorded into True, and pauses the hardware-logging thread for the
     # duration. Anything raising in between
@@ -719,14 +719,14 @@ def check_setup_resumes_hardware_logging_whatever_happens():
     S._session = object()
     S.config = object()
     S._cfg_file = 'site.yaml'
-    S._per_band_values = lambda: {4: {'band_delay_us': 8.8}}
     S._fraction_full_scale = 0.37
     S._cryocard_defaults = lambda: calls.append('card')
 
     def body(sess, resolved, **kw):
-        assert 'fraction_full_scale' not in kw, 'the live amplitude is not an input to setup; the record carries a measured one'
+        assert not {'fraction_full_scale', 'bands'} & set(kw), \
+            'a live value is not an input to setup; the record carries a measured one'
         assert not {'detectors_off', 'cryocard_defaults'} & set(kw), 'the application\'s parts are its own, not arguments'
-        calls.append(('body', kw['force'], kw['payload_size'], kw['bands'], kw['config_file']))
+        calls.append(('body', kw['force'], kw['payload_size'], kw['config_file']))
         raise Boom()
     saved = smurf_control.pysmurf.setup
     smurf_control.pysmurf.setup = body
@@ -737,7 +737,7 @@ def check_setup_resumes_hardware_logging_whatever_happens():
             pass
         else:
             raise AssertionError('the failure was swallowed')
-        assert calls == ['pause', ('body', True, 1024, {4: {'band_delay_us': 8.8}}, 'site.yaml'), 'resume'], \
+        assert calls == ['pause', ('body', True, 1024, 'site.yaml'), 'resume'], \
             f'a failed setup must not reach the cryostat card: {calls}'
         # A refusal from cryodaq is the legacy False, logged, still resuming.
         del calls[:]
@@ -854,20 +854,9 @@ def check_a_write_into_a_per_band_property_persists():
     holder.lms_freq_hz[4] = 12345.0
     assert holder.lms_freq_hz[4] == 12345.0
     assert holder._amplitude_scale is holder.amplitude_scale, 'the private field is the same dict'
-
-
-def check_setup_writes_the_live_delay_a_caller_set():
-    # The old setup() read the delay from the mutable properties, as it reads
-    # every other per-band value; `S.band_delay_us[0] = 8.8` before setup()
-    # wrote 8.8. The table setup() reads is the one the property hands out, so
-    # a value changed on the instance is what reaches the firmware; the three
-    # register views are gone with the key that fed them.
-    from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
-    holder = SmurfConfigPropertiesMixin()
-    holder.copy_config_to_properties(load_mapping(minimal()))
-    assert holder.band_delay_us[4] == 2.4
-    holder.band_delay_us[4] = 8.8
-    assert holder._per_band_tables['band_delay_us'][4] == 8.8, 'the live edit was not kept'
+    # The delay is one such table (a write persists on the instance; setup()
+    # writes the configuration, not the instance); the three register views
+    # are gone with the key that fed them.
     for gone in ('ref_phase_delay', 'ref_phase_delay_fine', 'lms_delay'):
         assert not hasattr(holder, gone), f"{gone} is still a configuration property"
 
