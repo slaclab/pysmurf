@@ -343,10 +343,10 @@ class SmurfControl(SmurfCommandMixin,
         zeroed, the cryostat card's amplifier defaults where a card is
         present, and the timing reference selected. What runs is
         :func:`pysmurf.setup` -- the readout's :func:`cryodaq.setup`, the
-        tracking modality's configuration and the detector biases -- on
-        this client's configuration, then this client's cryostat card
-        defaults; this method turns the outcome into the ``bool`` callers
-        expect, and pauses hardware logging around it.
+        tracking modality's configuration, the detector biases and the
+        cryostat card's amplifier defaults -- on this client's
+        configuration; this method turns the outcome into the ``bool``
+        callers expect, and pauses hardware logging around it.
 
         The configuration is what is written: a per-band property edited on
         this instance (``S.band_delay_us[0] = 8.8``) is not. A value an
@@ -406,10 +406,6 @@ class SmurfControl(SmurfCommandMixin,
             pysmurf.setup(
                 self._session, self.config, force=force_configure,
                 payload_size=payload_size, config_file=self._cfg_file)
-            # The cryostat card is the platform's; until it is offered as a
-            # capability, its defaults are this client's, applied once the
-            # system is set up.
-            self._cryocard_defaults()
             return True
         except cryodaq.SetupError as e:
             self.log(f'\033[91m{e}\033[00m', self.LOG_ERROR)
@@ -422,31 +418,6 @@ class SmurfControl(SmurfCommandMixin,
             if self._hardware_logging_thread is not None:
                 self.log('Resuming hardware logging.', self.LOG_USER)
                 self.resume_hardware_logging()
-
-    def _cryocard_defaults(self):
-        """Read the cryostat card's temperature and bias its amplifier gates, where there is one.
-
-        Not part of :func:`pysmurf.setup`: the card is reached through this
-        client's ``CryoCard`` and amplifier tables, which move when the
-        platform offers the card as a capability.
-        """
-        try:
-            if self.platform_has('rtm.cryocard.write'):
-                ## Removed this because better error handling for cc
-                ## communication in
-                ## https://github.com/slaclab/pysmurf/pull/794 Causes this
-                ## command to stall and error out on systems with no
-                ## cryostat card connected.
-                ## also read the temperature of the CC
-                self.log(f"Cryocard temperature = {self.C.read_temperature()}")
-
-                # If C02, set the gate voltages to the default.
-                # If C04, also set the drain voltages to zero.
-                self.set_amp_defaults()
-        except Exception:
-            self.log("Attempts to communicate with a cryocard "
-                     "failed!  Will assume no cryostat card is"
-                     " connected and skip cryocard setup steps.")
 
     def make_dir(self, directory):
         """Create directory on file system at the specified path.

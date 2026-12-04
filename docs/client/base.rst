@@ -37,3 +37,8 @@ bias
 ----
 .. automodule:: pysmurf.bias
     :members:
+
+amplifiers
+----------
+.. automodule:: pysmurf.amplifiers
+    :members:

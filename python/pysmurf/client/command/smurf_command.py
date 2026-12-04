@@ -25,6 +25,7 @@ import numpy as np
 from packaging import version
 
 import cryodaq
+import pysmurf.amplifiers
 from pysmurf.client.base import SmurfBase
 from pysmurf.client.util import tools, dscounters
 
@@ -7707,65 +7708,35 @@ class SmurfCommandMixin(SmurfBase):
         return volts
 
     def set_amp_gate_voltage(self, amp, voltage, override = False, **kwargs):
-        """
-        Set the voltage out one of the RTM DACs, into the cryocard,
-        such that the voltage out the cryocard is the given voltage.
-        To do this, use the conversion factors "gate_bit_to_volt". The
-        gate conversion is computed analytically.
+        r"""Sets the gate voltage of one cryogenic RF amplifier.
 
-        The DACs do not respond unless their DAC enable register is
-        0x2, enabled.  The DACs still output voltage even if their
-        enable register is 0xe, disabled.
+        Forwards to :func:`pysmurf.amplifiers.set_gate_voltage` with this
+        client's configuration and cryostat card: the voltage out of the
+        card at the gate is converted to DAC units with the amplifier's
+        ``gate_bit_to_volt`` and written to the card's HEMT gate DAC or the
+        RTM slow DAC the configuration names. The DACs do not respond unless
+        enabled. Offline, nothing is written.
 
         Parameters
         ----------
         amp : str
             Use '50k' and 'hemt' for the C02 amps, and '50k1',
-            '50k2', 'hemt1' and 'hemt2' for the C04 amps.
-
+            '50k2', 'hemt1' and 'hemt2' for the C04 amps. An amplifier the
+            connected card's revision does not have is refused.
         voltage : float
             The desired voltage going out the cryocard amp.
+        override : bool, optional, default False
+            Write a voltage outside the amplifier's configured gate range
+            (C04 amps) anyway; otherwise it is refused with ValueError.
+        \**kwargs
+            Kept for callers that pass them; nothing reads them. In
+            particular ``execute`` no longer withholds the write.
         """
-        self.C.assert_amps_match_this_cryocard(list(amp))
-
-        if amp == 'hemt' or amp == 'hemt1':
-            if amp == 'hemt':
-                bit_to_volt = self.amplifier['bit_to_V_hemt']
-            else:
-                bit_to_volt = self.amplifier['hemt1']['gate_bit_to_volt']
-
-            bits = voltage / bit_to_volt
-            nbits = self._rtm_slow_dac_nbits
-
-            if bits > 2**(nbits-1)-1:
-                self.log(f'{amp} voltage overflowed high, setting to max.')
-                bits = 2**(nbits-1)-1
-
-            elif bits < -2**(nbits-1):
-                self.log(f'{amp} voltage overflowed low, setting to min.')
-                bits = -2**(nbits-1)
-
-            self.log(f'Setting hemt or hemt1 gate to {bits} bits given {voltage} volts.')
-            self._set_by_name('rtm.amp_gate_dac.data_array', bits, **kwargs)
-
-        elif amp == '50k':
-            dac_num = self.amplifier['dac_num_50k']
-            bit_to_volt = self.amplifier['bit_to_V_50k']
-            bits = voltage / bit_to_volt
-            self.set_rtm_slow_dac_data(dac_num, bits, **kwargs)
-
-        else:
-            min = self.amplifier[amp]['gate_volt_min']
-            max = self.amplifier[amp]['gate_volt_max']
-
-            if not override:
-                assert voltage >= min and voltage <= max, f'Voltage {voltage} for amp {amp} out of bounds, {min}, {max}'
-
-            dac_num = self.amplifier[amp]['gate_dac_num']
-            bit_to_volt = self.amplifier[amp]['gate_bit_to_volt']
-            bits = voltage / bit_to_volt
-            self.log(f'Setting {amp} gate to {bits} via DAC {dac_num}, given {voltage} Volts')
-            self.set_rtm_slow_dac_data(dac_num, bits, **kwargs)
+        if self.offline:
+            self.log(f'OFFLINE: not setting the {amp} gate voltage', self.LOG_INFO)
+            return
+        pysmurf.amplifiers.set_gate_voltage(self._session, self.config, amp, voltage,
+                                            override=override, card=self.C)
 
     def get_amp_drain_voltage(self, amp):
         """
@@ -8015,11 +7986,13 @@ class SmurfCommandMixin(SmurfBase):
     def set_amp_defaults(self):
         """Applies default gate bias to all cryogenic RF amplifiers.
 
-        Reads default gate voltages from the pysmurf cfg file and sets
-        them.  On C04/C05 revision cryostat cards, configures all four
-        amplifier gates.  Does not touch drain power supplies or drain
-        voltages — call :func:`set_amp_drain_voltage` separately after
-        confirming gate bias is correct.
+        Forwards to :func:`pysmurf.amplifiers.gate_defaults` with this
+        client's configuration and cryostat card: the default gate voltages
+        come from the ``amplifier`` section, and the card's revision says
+        which gates there are -- two on a C02, four on a C04. Does not touch
+        drain power supplies or drain voltages; call
+        :func:`set_amp_drain_voltage` separately after confirming gate bias
+        is correct. Offline, nothing is written.
 
         Should be called when drain power supplies are disabled and
         RTM DAC outputs are enabled (typical state after boot).
@@ -8029,25 +8002,10 @@ class SmurfCommandMixin(SmurfBase):
         :func:`set_amp_drain_voltage` : Set drain voltage (C04/C05).
         :func:`set_amp_gate_voltage` : Set individual gate voltage.
         """
-        major, minor, patch = self.C.get_fw_version()
-
-        # Enable the HEMT gate DAC on the C02, or HEMT1 gate DAC on the C04.
-        self._set_by_name('rtm.amp_gate_dac.enable_array', 0x2)
-
-        if major == 1 or major == 10:
-            volt = self.amplifier['LNA_Vg']
-            self.set_amp_gate_voltage('50k', volt)
-
-            volt = self.amplifier['hemt_Vg']
-            self.set_amp_gate_voltage('hemt', volt)
-
-        if major == 4:
-            for amp in self.C.list_of_c04_amps:
-
-                # Set the gates to their defaults.
-
-                gate_volt_default = self.amplifier[amp]['gate_volt_default']
-                self.set_amp_gate_voltage(amp, gate_volt_default)
+        if self.offline:
+            self.log('OFFLINE: not biasing the amplifier gates', self.LOG_INFO)
+            return
+        pysmurf.amplifiers.gate_defaults(self._session, self.config, card=self.C)
 
     def get_amplifier_biases(self):
         """Returns bias state for all cryogenic RF amplifiers.
