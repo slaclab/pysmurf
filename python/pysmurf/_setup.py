@@ -10,8 +10,10 @@
 #    session. The readout core's ``cryodaq.setup`` brings the readout to its
 #    operating state; this runs it, then the tracking modality's configuration
 #    (the flux ramp and the loop's registers, ``cryodaq.tracking``), then the
-#    detector biases zeroed (``pysmurf.bias``), and records the configuration
-#    once all of it has run.
+#    detector biases zeroed (``pysmurf.bias``) and the cryogenic amplifiers'
+#    gates biased through the cryostat card where the platform has one
+#    (``pysmurf.amplifiers``), and records the configuration once all of it
+#    has run.
 #
 #        import cryodaq, pysmurf
 #        with cryodaq.connect('crate:4') as sess:
@@ -34,7 +36,7 @@ from typing import Any, Optional
 
 import cryodaq
 from cryodaq import config
-from pysmurf import bias
+from pysmurf import amplifiers, bias
 
 
 def setup(sess: Any, resolved: config.Resolved, *, force: bool = False, payload_size: int = 2048, timeout: float = cryodaq.CONFIGURE_TIMEOUT_S,
@@ -45,17 +47,19 @@ def setup(sess: Any, resolved: config.Resolved, *, force: bool = False, payload_
     procedure, then the readout's operating state), the tracking modality's
     configuration (:func:`cryodaq.tracking.apply_config`: the loop's per-band
     registers, feedback off, the flux ramp), the detector biases zeroed
-    (:func:`pysmurf.bias.detectors_off`), then the record. The record carries
+    (:func:`pysmurf.bias.detectors_off`), the amplifier gates biased to their
+    configured defaults (:func:`pysmurf.amplifiers.gate_defaults`), then the
+    record. The record carries
     the server's pysmurf version and the configuration file it started from;
     a part that fails leaves none. Server and client are one release: the
     server's procedure is part of the setup, and a server from another
     release may do it differently; a version that is not the client's is
     logged at connection.
 
-    The cryostat card's amplifiers are not biased here: the card is the
-    platform's, and its defaults are the legacy client's
-    (``SmurfControl.setup()`` applies them after this) until the platform
-    offers the card as a capability.
+    The amplifier gates are biased only where the platform map has the
+    cryostat card's mailbox, and a card that does not answer -- none
+    connected, which is how a bench without one looks -- is logged and
+    skipped: the readout is set up either way.
 
     Parameters
     ----------
@@ -87,6 +91,13 @@ def setup(sess: Any, resolved: config.Resolved, *, force: bool = False, payload_
     cryodaq.setup(sess, resolved, force=force, payload_size=payload_size, timeout=timeout, record=False)
     cryodaq.tracking.apply_config(sess, resolved)
     bias.detectors_off(sess, resolved)
+    if amplifiers.cryocard_present(sess):
+        try:
+            amplifiers.gate_defaults(sess, resolved)
+        except RuntimeError as e:
+            # What the card's protocol raises when the card does not answer.
+            sess.log.log(cryodaq.LOG_ERROR, "The cryostat card did not answer (%s); assuming none is "
+                         "connected and skipping its amplifier defaults.", e)
     # The server's version is what the record names: it is the server that
     # applied the configuration, and the client may be another release.
     extra = {'pysmurf_version': sess.get('application.version'), 'config_file': config_file}
