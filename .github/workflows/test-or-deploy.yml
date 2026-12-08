@@ -193,6 +193,17 @@ jobs:
           docker container exec server \
             /bin/bash -c "cd /usr/local/src/pysmurf && python3 tests/cryodaq/check_setup_steps.py"
 
+      # - Check that a write through the session lands in a register of each
+      #   shape the trees have -- integer and float scalars, booleans, per-channel
+      #   arrays, a list-valued server variable -- from every Python and NumPy
+      #   type a caller produces, over a VirtualClient as a session writes, and
+      #   that the raw values rogue refuses are still refused (so the conversion
+      #   is seen to be needed). Needs rogue, so it runs here.
+      - name: Check the session's writes against real registers
+        run: |
+          docker container exec server \
+            /bin/bash -c "cd /usr/local/src/pysmurf && python3 tests/cryodaq/check_session_writes.py"
+
       # - Check what the server launcher decides from a crate slot -- address,
       #   lane, bays, defaults, firmware, reboot -- replayed from recorded
       #   shelf-manager answers and compared with what the bash launcher it
@@ -344,9 +355,14 @@ jobs:
       # Resolve every catalog name against committed dumps of both firmware
       # generations, so a name that no longer matches the firmware fails a build
       # rather than a night on a crate. Reads the dumps out of the repository, so
-      # this needs nothing installed and runs on a fork's pull request too.
+      # this needs nothing installed and runs on a fork's pull request too. The
+      # selftest drives each check with an input it must refuse, over fake maps
+      # of every platform the check reads, so a check that stopped matching is
+      # seen here rather than passing over nothing.
       - name: Resolve the cryodaq names against firmware tree dumps
-        run: python3 tests/cryodaq/check_catalog_resolves.py
+        run: |
+          python3 tests/cryodaq/check_catalog_resolves.py
+          python3 tests/cryodaq/check_catalog_resolves.py --selftest
 
       # sodetlib drives this client from another repository, so its use of it cannot
       # be found by reading this one: a refactor here can remove a method nothing
@@ -362,6 +378,23 @@ jobs:
       # needs neither rogue nor the client's plotting stack.
       - name: Check the client glue over the session
         run: python3 tests/cryodaq/check_client_glue.py
+
+      # Setting a system up is the server's procedure, then the client's half:
+      # gated on the record it writes rather than the server's flag, the
+      # server waited for before its verdict is read, hardware the platform map
+      # does not declare left alone, the flux ramp at the values the formulas
+      # give, a timing mode selected read back as that mode. Over a stand-in
+      # session, so this needs neither rogue nor the client's plotting stack.
+      - name: Check the client's setup over the session
+        run: python3 tests/cryodaq/check_client_setup.py
+
+      # A write through the session arrives in the register's own type whatever
+      # Python type produced the value, and a value the register cannot hold
+      # exactly is refused rather than rounded or wrapped. The conversion rules
+      # run here without NumPy or rogue (the array rules and the writes to
+      # real registers run in the server container, where both are).
+      - name: Check the session's write conversions
+        run: python3 tests/cryodaq/check_session_writes.py
 
       # A configuration split over layers resolves to what the equivalent single
       # file does, every key names the layer that set it, and the record of what

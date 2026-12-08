@@ -1,10 +1,19 @@
 #!/usr/bin/env python
 #-----------------------------------------------------------------------------
-# Title      : pysmurf command module - CryoCard class
+# Title      : pysmurf Cryostat Card
 #-----------------------------------------------------------------------------
-# File       : pysmurf/command/cryo_card.py
+# File       : cryocard.py
 # Created    : 2018-09-21
 # Author     : Joe Frisch
+#-----------------------------------------------------------------------------
+# Description:
+#    The cryostat card's protocol: the card is driven through its PIC's
+#    mailbox on the RTM, a pair of registers written with a command word and
+#    read for the reply. `CryoCard` takes the two resolved nodes and knows the
+#    card's addresses -- firmware version, relays, temperature, power-supply
+#    enables, optical transmitters -- for the C02 and C04 revisions. Where the
+#    mailbox lives is the platform's; what is said over it is here.
+#    Moved from pysmurf.client.command.cryo_card.
 #-----------------------------------------------------------------------------
 # This file is part of the pysmurf software package. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -14,12 +23,22 @@
 # copied, modified, propagated, or distributed except according to the terms
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
+import logging
 import time
 import os
 
-import numpy as np
+class _Log:
+    """Where the card logs when the caller hands over no logger: the module's stdlib logger.
 
-from ..base.logger import SmurfLogger
+    Shaped as the legacy client's logger is used here -- called with a message
+    and an optional level, with named levels -- so one protocol class serves
+    both callers.
+    """
+    levels = {'info': logging.INFO, 'error': logging.ERROR}
+
+    def __call__(self, msg, level=logging.INFO):
+        logging.getLogger(__name__).log(level, msg)
+
 
 def write_csv(filename, header, line):
     should_write_header = os.path.exists(filename)
@@ -57,8 +76,10 @@ class CryoCard():
             The mailbox a reply is read from.
         writepv : rogue node
             The mailbox a command word is written to.
-        log : SmurfLogger, optional
-            Where to log retries and failures.
+        log : callable, optional
+            Where to log retries and failures: called with a message and an
+            optional level, and carrying named ``levels`` -- the legacy
+            client's logger, or by default the module's stdlib logger.
 
         Ref https://github.com/slaclab/smurfc/blob/C02/firmware/src/ccard.h
         Ref https://github.com/slaclab/smurfc/blob/C04/firmware/src/ccard.h
@@ -86,7 +107,7 @@ class CryoCard():
         self.list_of_c02_and_c04_amps = self.list_of_c02_amps + self.list_of_c04_amps
 
         # basic logging capacity
-        self.log = SmurfLogger() if log is None else log
+        self.log = _Log() if log is None else log
 
     def do_read(self, address):
         r"""Writes query to cryostat card PIC and reads reply.
@@ -129,8 +150,9 @@ class CryoCard():
         :param address the address on the PIC (e.g. 0x2)
         :returns the response from caput
         """
-        # not all integer types are accepted
-        return self.writepv.set(np.uint32(cmd_make(read, address, value)))
+        # A Python int: the callers build relay words with numpy, whose scalars
+        # and 0-d arrays rogue refuses on a register write.
+        return self.writepv.set(int(cmd_make(read, address, value) & 0xFFFFFFFF))
 
     def write_relays(self, relay):
         """Writes the relay bit pattern to the cryostat card.

@@ -24,7 +24,7 @@
 
 from typing import Optional
 
-__all__ = ['CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError']
+__all__ = ['CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError', 'SetupError']
 
 
 class CryodaqError(Exception):
@@ -55,6 +55,30 @@ class UnresolvedName(CryodaqError):
         tried = f" (tried {pattern!r})" if pattern else ''
         why = f": {reason}" if reason else ''
         super().__init__(f"cannot resolve {name!r}{tried}{why}")
+
+
+class SetupError(CryodaqError):
+    """The system could not be set up, or was refused; the message says why.
+
+    Raised by ``cryodaq.setup`` and the functions it composes. A *refusal*
+    (``refused`` is true) is a setup not attempted: the server already holds a
+    record of one (pass ``force=True`` to redo it), the configuration names no
+    band or an unknown timing reference. A *failure* is a setup that could not
+    complete: a server still configuring when the wait runs out, or a
+    configuration procedure the server ends in error -- then the message is
+    the server's, naming the step that failed. Nothing is recorded either way.
+
+    Parameters
+    ----------
+    message : str
+        Why, in a sentence.
+    refused : bool, optional
+        True for a refusal, false for a failure.
+    """
+
+    def __init__(self, message: str, *, refused: bool = False):
+        self.refused = refused
+        super().__init__(message)
 
 
 class ConfigError(CryodaqError):

@@ -70,13 +70,21 @@ import threading
 import time
 import zipfile
 
+import numpy as np
 import pyrogue as pr
 import pyrogue.interfaces
 
-import cryodaq
-import cryodaq.server
-import cryodaq.server._firmware
-from cryodaq import platform
+# The checks test the tree they sit in, whichever pysmurf is installed: in
+# this interpreter, and in every one they launch (the client checks and the
+# server children), which inherit the environment.
+_PYTHON = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'python'))
+sys.path.insert(0, _PYTHON)
+os.environ['PYTHONPATH'] = os.pathsep.join([_PYTHON] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p])
+
+import cryodaq                                                  # noqa: E402
+import cryodaq.server                                           # noqa: E402
+import cryodaq.server._firmware                                 # noqa: E402
+from cryodaq import platform                                    # noqa: E402
 
 # How long a tuning process gets before the bounded wait gives up. Nothing here
 # has resonators to find, so a run that has not ended in this long is a stall,
@@ -144,8 +152,11 @@ EXPECTED_BANDS = tuple(range(8))
 # How long a child interpreter that opened a session gets to be gone. Generous
 # on purpose: connecting to this tree takes about a second and the close at exit
 # waits on the monitor thread, so anything near this bound is a hang and not a
-# slow machine.
+# slow machine. The children run `EXIT_WAVE` at a time -- a wave sized so that
+# it costs about what one child costs on an otherwise idle machine -- and the
+# bound is per wave, from its launch.
 EXIT_DEADLINE_S = 30
+EXIT_WAVE = 8
 
 # How long a child interpreter that builds the SMuRF client against three servers
 # gets: each connect takes a few seconds; this bounds a hang.
@@ -540,6 +551,65 @@ def check_a_recorded_configuration_is_read_back_from_the_server():
             SESSION.set(name, '')
 
 
+def check_the_readouts_setup_writes_its_operating_state_to_real_registers():
+    """``cryodaq.setup`` then the tracking modality's ``apply_config`` over this tree: every value written lands and reads back.
+
+    The stand-in checks hold setup to its order and its decisions; this holds
+    its writes to rogue, which takes a register's value only in the register's
+    own type. The server reports itself configured (set from its side above),
+    so the server's half is skipped as on a server started with ``--configure``
+    and the client's half runs: per-band values, tones off, the stream, then
+    the modality's configuration (the loop's registers, feedback off, the flux ramp),
+    the record. The per-band geometry the formulas read is the band devices'
+    own, so nothing is planted.
+    """
+    import tempfile
+    from cryodaq import config
+    bands = list(SESSION.indices('band'))
+    block = {'feedback_enable': 1, 'feedback_polarity': 1, 'feedback_gain': 256, 'feedback_limit_khz': 225.0,
+             'att_uc': 12, 'att_dc': 0, 'trigger_reset_delay': 60, 'lms_gain': 7, 'band_delay_us': 2.4,
+             'gradient_descent_gain': 0.05, 'gradient_descent_averages': 2, 'gradient_descent_converge_hz': 0.02,
+             'gradient_descent_momentum': 1, 'gradient_descent_step_hz': 0.005, 'gradient_descent_beta': 0.4,
+             'eta_scan_averages': 2, 'eta_scan_del_f': 40000}
+    values = {'attenuator': {'att1': 0, 'att2': 1, 'att3': 2, 'att4': 3},
+              'flux_ramp': {'num_flux_ramp_counter_bits': 32}, 'timing': {'timing_reference': None},
+              'tune': {'fraction_full_scale': 0.495, 'reset_rate_khz': 4.0},
+              # A whole float for an integer register and a NumPy integer, as a file or a caller produces them.
+              'bands': {str(b): dict(block, lms_gain=7.0, trigger_reset_delay=np.int64(60)) for b in bands}}
+    resolved = config.Resolved(values=values, provenance={}, hash=config.hash_of(values), layers=('t1',))
+    status = tempfile.mkdtemp(prefix='cryodaq_t1_setup_')
+    saved_paths = SESSION.paths
+    SESSION.paths = cryodaq.Paths(status, status, status, status, status)
+    try:
+        assert SESSION.resolved_config() is None, 'a record was already on the server'
+        assert cryodaq.setup(SESSION, resolved, payload_size=1024) is resolved
+        cryodaq.tracking.apply_config(SESSION, resolved)
+        for b in bands:
+            assert SESSION.get(f'band[{b}].lms.gain') == 7 and SESSION.get(f'band[{b}].trigger_reset_delay') == 60
+            assert SESSION.get(f'band[{b}].feedback.gain') == 256
+            assert abs(SESSION.get(f'band[{b}].delay_us') - 2.4) < 0.05, SESSION.get(f'band[{b}].delay_us')
+            n = int(SESSION.get(f'band[{b}].n_channels'))
+            assert list(SESSION.get(f'band[{b}].tone.amplitude')) == [0] * n
+            assert list(SESSION.get(f'band[{b}].feedback.enable_array')) == [0] * n
+        assert SESSION.get('stream.enable') == 1 and SESSION.get('stream.payload_size') == 1024
+        assert list(SESSION.get('stream.channel_mask')) == [0]
+        assert SESSION.get('flux_ramp.ramp_max_cnt') == 76799, SESSION.get('flux_ramp.ramp_max_cnt')
+        assert SESSION.resolved_config().hash == resolved.hash, 'the record was not written'
+        # Refused the second time without force. (Forced, it would run the server's
+        # procedure, which this tree has no register layers for.)
+        try:
+            cryodaq.setup(SESSION, resolved)
+        except cryodaq.SetupError as e:
+            assert e.refused, e
+        else:
+            raise AssertionError('a second setup was not refused')
+    finally:
+        SESSION.paths = saved_paths
+        SESSION.clear_config()
+        for name in ('application_config.resolved', 'application_config.hash', 'application_config.written_at'):
+            SESSION.set(name, '')
+
+
 def check_reading_and_writing_by_name():
     """set() then get() on the same name round trips through the register."""
     name = f"band[{BAND}].ops.gradient_descent.max_iters"
@@ -547,6 +617,19 @@ def check_reading_and_writing_by_name():
     try:
         SESSION.set(name, 7)
         assert SESSION.get(name) == 7, SESSION.get(name)
+        # The value arrives in the register's type unless the caller skips the
+        # conversion, in which case rogue judges the type itself.
+        SESSION.set(name, np.int64(8))
+        assert SESSION.get(name) == 8
+        try:
+            SESSION.set(name, np.int64(9), convert=False)
+        except Exception:
+            pass
+        else:
+            raise AssertionError('rogue took a NumPy integer raw: is the conversion still needed?')
+        assert SESSION.get(name) == 8
+        SESSION.set(name, 10, convert=False)
+        assert SESSION.get(name) == 10
     finally:
         SESSION.set(name, original)
 
@@ -727,12 +810,19 @@ def check_the_platform_probe_opens_the_link_before_reading():
     runs before that tree exists, so it has to start the link itself around its
     one read and stop it again for the real tree to open. An emulated memory needs
     no link, so nothing else here would notice a probe that read over a closed
-    one; the transport here is an emulated memory with a stamp planted in it and
-    a stand-in link that records when it is started and stopped, and the order is
-    what is asserted.
+    one; the transport here is an emulated memory with a stamp planted in it that
+    records when it is read, and a stand-in link that records when it is started
+    and stopped; the order is what is asserted.
     """
     import pyrogue.interfaces.simulation
     events = []
+
+    class Memory(pyrogue.interfaces.simulation.MemEmulate):
+        def _doTransaction(self, transaction):
+            # Every register the probe reads passes here; one event for all of them.
+            if events[-1:] != ['read']:
+                events.append('read')
+            return pyrogue.interfaces.simulation.MemEmulate._doTransaction(self, transaction)
 
     class Link(pr.Device):
         def __init__(self):
@@ -746,20 +836,11 @@ def check_the_platform_probe_opens_the_link_before_reading():
             pr.Device._stop(self)
             events.append('stop')
 
-    srp = pyrogue.interfaces.simulation.MemEmulate()
+    srp = Memory()
     address = ROOT.getNode(platform.by_name(EXPECTED_PLATFORM[PLATFORM]).tag_path).address
     for offset, byte in enumerate(stamp_for(EXPECTED_IMAGE[PLATFORM]).encode()):
         srp._data[address + offset] = byte
-    original = platform.from_stamp
-
-    def from_stamp(stamp):
-        events.append('read')
-        return original(stamp)
-    platform.from_stamp = from_stamp
-    try:
-        pmap = cryodaq.server._firmware.probe_platform(probe_transport(srp, [Link()]))
-    finally:
-        platform.from_stamp = original
+    pmap = cryodaq.server._firmware.probe_platform(probe_transport(srp, [Link()]))
     assert pmap.name == EXPECTED_PLATFORM[PLATFORM], pmap.name
     assert events == ['start', 'read', 'stop'], f"the probe did not bracket its read: {events}"
 
@@ -1061,6 +1142,92 @@ def check_the_rfmc_composition_carries_its_converter_and_clock_file():
         raise AssertionError('an RFMC server was composed with no path to its converter')
 
 
+def check_the_rfmc_freeze_step_runs_the_packages_own_procedure():
+    """The firmware package's train-and-freeze runs on this tree and leaves the freeze asserted.
+
+    The procedure's last step hands the package's own train-and-freeze function
+    (``rfmc_cryo_det.train_adc_cal``, releases v1.6.1 / v2.1.1 on) the tree's top
+    level, rather than copying it; what that function needs of
+    the object it is given is the package's to change, so it is run here on the
+    emulated tree built from the release -- the one gate short of a board that
+    sees a rename or a wider dependency. Emulated memory holds what is written,
+    so the manual freeze reads back asserted on every band afterwards.
+
+    An emulated band mask reads 0, which would let the function train nothing
+    and the check see only the final freeze write, so a mask of two bands is
+    planted in the emulated memory underneath the read-only register, as the
+    build stamp is: the function must then switch and restore those bands'
+    noise generators, and report a training level for those two bands and no
+    other. The mask is cleared again after, so the checks that follow see the
+    tree they expect.
+    """
+    from cryodaq.platform import rfmc
+    root = ROOT
+    if PLATFORM != 'rfmc':
+        assert not hasattr(root.setup, 'freeze_adc_calibration')
+        return
+    assert root.getNode(rfmc.ADC_CALIBRATION) is not None, 'this release has no CalibrationFreeze device'
+    manual = root.getNode(f'{rfmc.ADC_CALIBRATION}.ManualFreeze')
+    auto_enable = root.getNode(f'{rfmc.ADC_CALIBRATION}.AutoEnable')
+    # Two bands no other check drives (the client checks work band 0), one left out of
+    # the mask: 0x60.
+    on, off, idle = 5, 6, 3
+    mask = root.getNode(rfmc.FIRMWARE_BAND_MASK)
+    noise = {b: root.getNode(f'{rfmc.BAND.format(band=b)}.noiseSelect') for b in (on, off, idle)}
+    memory = root._transport.srp._data
+    was = memory.get(mask.address, 0)
+    memory[mask.address] = (1 << on) | (1 << off)
+    try:
+        # The firmware enables a band's device from its bit of the mask once the mask has
+        # been read back -- by the root's initial read at start, or by a read of the whole
+        # tree -- and rogue's update thread has recomputed the enable from it. A device
+        # still disabled takes a write into rogue's shadow and never into the memory,
+        # where the function would then find the old value and faithfully restore it; so
+        # the two bands are waited for, and the prepared value is required to be in the
+        # memory before the function runs.
+        root.ReadAll()
+        assert mask.value() == 0x60, f'the planted band mask reads {mask.value():#x}'
+        # The enables follow the mask through the update of every variable the read
+        # touched, which rogue's update thread runs after the read returns (tens of
+        # seconds in emulation); the barrier is waited on, as the configuration procedure
+        # waits before reporting its end -- here from a thread, so the wait is bounded.
+        barrier = threading.Thread(target=root.waitOnUpdate, daemon=True)
+        barrier.start()
+        barrier.join(120.0)
+        assert not barrier.is_alive(), 'the update pass after the read did not end in 120 s'
+        if not all(noise[b].parent.enable.value() is True for b in (on, off)):
+            link = root.getNode(f'{rfmc.ADC_CALIBRATION.rsplit(".", 1)[0]}.BUILD_DSP_G_{on}')
+            probe = dict(link_value=link.value(), link_get=link.get(), enable_after=noise[on].parent.enable.value(),
+                         enable_deps=[d.path for d in getattr(noise[on].parent.enable, '_deps', [])],
+                         queue=root._updateQueue.qsize(),
+                         track={tid: (t._count, len(t._list)) for tid, t in root._updateTrack.items()},
+                         me=threading.get_ident(), threads=sorted(t.name for t in threading.enumerate()))
+            raise AssertionError(f'the planted mask did not enable bands {on} and {off} once the update pass ended: {probe}')
+        noise[on].set(1)                         # one generator on, one off, one untouched
+        noise[off].set(0)
+        noise[idle].set(1)
+        auto_enable.set(0)
+        manual.set(0)
+        assert memory.get(noise[on].address) == 1 << noise[on].bitOffset[0], \
+            f'the noise select of band {on} was not written to the emulated memory (device enabled: ' \
+            f'{noise[on].parent.enable.value()}); the function would restore the old value'
+
+        def generators():
+            return (noise[on].get(), noise[off].get(), noise[idle].get())
+        root.setup.freeze_adc_calibration(root)
+        assert manual.get() == 0xFF, f'ManualFreeze reads {manual.get():#x} after the procedure, expected 0xff'
+        levels = root.setup.firmware_train_adc_cal()(root.getNode(rfmc.FPGA))
+        assert sorted(levels) == [on, off], f'the function trained bands {sorted(levels)}, the mask names [5, 6]'
+        assert generators() == (1, 0, 1), ('the band noise generators were not restored to what they were before the '
+                                           f'training: bands (5, 6, 3) read {generators()}, were (1, 0, 1)')
+        assert auto_enable.get() == 0, f'AutoEnable reads {auto_enable.get():#x} after the procedure, was 0'
+    finally:
+        for node in noise.values():
+            node.set(0)
+        memory[mask.address] = was
+        root.ReadAll()
+
+
 def check_the_defaults_a_platforms_package_ships_come_first_under_any_layer_given():
     """The RFMC loads its package's ``defaults.yml`` first and every given layer after it; the AMC, whose defaults are the population's, loads only what it is given.
 
@@ -1181,10 +1348,13 @@ def check_the_server_reports_the_bays_it_was_built_with():
         reported = list(ROOT.getNode(f'{platform.STATUS_DEVICE_PATH}.EnabledBays').get())
         assert reported == [0, 1], f"both quads are on the tree; reported {reported}"
         return
+    # No operations on this root: what is read is the status device, and a
+    # started tree carrying the operations' large arrays takes half a minute
+    # to stop while rogue renders them.
     root = pysmurf.core.server.compose(
         transport=cryodaq.server.emulation(pysmurf.core.emulators.StreamDataSource()),
         platform_name=EXPECTED_PLATFORM[PLATFORM], server_port=free_port(), polling=False,
-        support=firmware_support(), top_level_options=dict(disableBay1=True))
+        support=firmware_support(), top_level_options=dict(disableBay1=True), providers=())
     expected = [0] if EXPECTED_FRONT_END[PLATFORM] else []
     with root:
         reported = list(root.getNode(f'{platform.STATUS_DEVICE_PATH}.EnabledBays').get())
@@ -1222,6 +1392,18 @@ def check_the_application_server_has_its_capture_receivers_by_default():
         without.release()
 
 
+_CLIENT_PROBE = None
+
+
+def client_import_probe():
+    """Whether ``pysmurf.client`` imports in a child interpreter: probed once per run, kept for every check that asks."""
+    global _CLIENT_PROBE
+    if _CLIENT_PROBE is None:
+        _CLIENT_PROBE = subprocess.run([sys.executable, '-c', 'import pysmurf.client'],
+                                       capture_output=True, text=True)
+    return _CLIENT_PROBE
+
+
 def check_the_application_client_refuses_a_server_without_its_application():
     """``SmurfControl`` connects to a server pysmurf composed and refuses one it did not.
 
@@ -1239,7 +1421,7 @@ def check_the_application_client_refuses_a_server_without_its_application():
     ``SmurfControl`` writes logs and reads its cfg, which this harness does not
     want in its own process -- and the verdicts come back on its stdout.
     """
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         # The SMuRF client needs its own dependencies (schema, matplotlib ...)
         # beside rogue; an interpreter without them cannot build one.
@@ -1359,13 +1541,13 @@ def check_the_application_client_configures_through_the_server():
     layer load and the link check are stood in on the server, as in the
     procedure's own check; the cryocard steps skip as they do with no card.
     What is asserted is the client's end: ``setup()`` returns True, the
-    witnessed ramp period and this client's per-band values are on the
+    witnessed ramp period and the configuration's per-band values are on the
     tree, the record is on the server, and a procedure the server fails is
     a False with the failure named. Built in a child interpreter, as the
     refusal check is, and for the same reasons.
     """
     from cryodaq.server import _setup
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         raise Skipped("pysmurf.client does not import in this interpreter: "
                       f"{probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else 'no detail'}")
@@ -1400,7 +1582,7 @@ def check_the_application_client_configures_through_the_server():
         assert done.returncode == 0 and len(lines) == 7, \
             f"the client child exited {done.returncode}: {done.stdout[-600:]!r} {done.stderr[-800:]!r}"
         assert lines['SETUP'] == 'True', f"setup() returned {lines['SETUP']}: {done.stdout[-600:]!r}"
-        # The client's per-band values are on the tree: register, configured, in pairs.
+        # The configuration's per-band values are on the tree: register, configured, in pairs.
         band = lines['BAND'].split()
         assert band[1] == band[2] and band[3] == band[4] and float(band[5]) == float(band[6]), lines['BAND']
         assert lines['RAMP'].split() == ['76799', '1', '1'], lines['RAMP']
@@ -1438,7 +1620,7 @@ def check_a_measured_value_reaches_a_reattaching_client_and_setup_clears_it():
     """
     import json
     from cryodaq.server import _setup
-    probe = subprocess.run([sys.executable, '-c', 'import pysmurf.client'], capture_output=True, text=True)
+    probe = client_import_probe()
     if probe.returncode != 0:
         raise Skipped("pysmurf.client does not import in this interpreter")
     cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'cfg_files', 'b33',
@@ -1569,30 +1751,42 @@ def check_a_session_left_open_still_lets_the_interpreter_exit():
     exit code says otherwise. Neither can be checked in this process, what is
     being checked being an exit: a child opens a session, returns without closing
     it, and has to be gone, and gone cleanly, before the deadline. The abort is
-    intermittent, so the child runs ``EXIT_TRIALS`` times and every exit counts.
+    intermittent, so the child runs ``EXIT_TRIALS`` times and every exit counts;
+    the children run ``EXIT_WAVE`` at a time, each wave given the deadline.
     """
     for kwargs in ({}, {'monitor': False}):
         source = ('import cryodaq\n'
                   f"session = cryodaq.connect({ENDPOINT!r}, **{kwargs!r})\n"
                   "print(session.pmap.name)\n")
         exits = {}
-        for _ in range(EXIT_TRIALS):
+        for wave in range(0, EXIT_TRIALS, EXIT_WAVE):
+            children = [subprocess.Popen([sys.executable, '-c', source], text=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        for _ in range(min(EXIT_WAVE, EXIT_TRIALS - wave))]
+            deadline = time.monotonic() + EXIT_DEADLINE_S
             try:
-                done = subprocess.run([sys.executable, '-c', source], text=True,
-                                      timeout=EXIT_DEADLINE_S, capture_output=True)
-            except subprocess.TimeoutExpired:
-                raise AssertionError(
-                    f"a child that connected with {kwargs or 'the defaults'} and never "
-                    f"closed was still running after {EXIT_DEADLINE_S}s: an unclosed "
-                    "session holds the interpreter open") from None
-            exits[done.returncode] = exits.get(done.returncode, 0) + 1
-            assert EXPECTED_PLATFORM[PLATFORM] in done.stdout, \
-                f"the child never connected: {done.stdout.strip()!r} {done.stderr.strip()[-200:]}"
+                for child in children:
+                    try:
+                        out, err = child.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        raise AssertionError(
+                            f"a child that connected with {kwargs or 'the defaults'} and never "
+                            f"closed was still running after {EXIT_DEADLINE_S}s: an unclosed "
+                            "session holds the interpreter open") from None
+                    exits[child.returncode] = exits.get(child.returncode, 0) + 1
+                    assert EXPECTED_PLATFORM[PLATFORM] in out, \
+                        f"the child never connected: {out.strip()!r} {err.strip()[-200:]}"
+            finally:
+                # Whatever ended the wave early leaves no child of it behind.
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
         assert exits == {0: EXIT_TRIALS}, (
             f"with {kwargs or 'the defaults'}, {EXIT_TRIALS} children that never closed "
             f"exited {exits}: a non-zero exit after a clean run is the client being torn "
             f"down by its destructors rather than stopped (last stderr: "
-            f"{done.stderr.strip()[-200:]!r})")
+            f"{err.strip()[-200:]!r})")
 
 
 def check_the_configuration_procedure_ends_on_this_platform():

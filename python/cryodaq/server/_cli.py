@@ -83,10 +83,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
                        "--defaults-dir, and refused if it is in both.")
     group.add_argument('--platform', dest='platform_name', default=None,
                        choices=[m.name for m in platform.MAPS],
-                       help="Names the platform for an emulated server, whose transport reads no "
-                            "build stamp, and chooses among several platforms' archives in the "
-                            "firmware directory when no crate record can. On hardware the stamp "
-                            "identifies the platform and this, if given, is checked against it.")
+                       help="Names the platform when no carrier record can: a board with no crate "
+                            "or whose controller does not answer, or an emulated server. It chooses "
+                            "the firmware package and image in the firmware directory and how the "
+                            "image is checked and loaded. With a record it is checked against it, "
+                            "and on hardware the build stamp identifies the platform once there is "
+                            "a tree.")
     group.add_argument('--configure', '-c', action='store_true',
                        help="Apply the register configuration at startup.")
     group.add_argument('--nopoll', '-n', action='store_false', dest='polling',
@@ -239,9 +241,11 @@ def transport_from(args: argparse.Namespace, emulation_source: Any = None):
         transports have a real one and take nothing.
     """
     from cryodaq.server import _transport
+    missing = _launch.missing_addresses(args)
+    if missing:
+        raise SystemExit(f"{' and '.join(missing)} {'are' if len(missing) > 1 else 'is'} required for the "
+                         f"{args.transport} transport")
     if args.transport == 'eth':
-        if not args.ip_addr:
-            raise SystemExit("--addr is required for the eth transport")
         try:
             socket.inet_pton(socket.AF_INET, args.ip_addr)
         except OSError:
@@ -253,9 +257,7 @@ def transport_from(args: argparse.Namespace, emulation_source: Any = None):
                                dev_rssi=args.pcie_dev_rssi, dev_data=args.pcie_dev_data,
                                offload_card=not args.no_pcie_card)
     if args.transport == 'tcp-bridge':
-        for name, value in (('--ps-addr', args.ip_ps), ('--addr', args.ip_addr)):
-            if not value:
-                raise SystemExit(f"{name} is required for the tcp-bridge transport")
+        for value in (args.ip_ps, args.ip_addr):
             try:
                 socket.inet_pton(socket.AF_INET, value)
             except OSError:

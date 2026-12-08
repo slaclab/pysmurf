@@ -22,3 +22,23 @@ smurf_config_properties
 -----------------------
 .. automodule:: pysmurf.client.base.smurf_config_properties
     :members:
+
+setup
+-----
+.. automodule:: pysmurf._setup
+    :members: setup
+
+cryocard
+--------
+.. automodule:: pysmurf.cryocard
+    :members:
+
+bias
+----
+.. automodule:: pysmurf.bias
+    :members:
+
+amplifiers
+----------
+.. automodule:: pysmurf.amplifiers
+    :members:

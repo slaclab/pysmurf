@@ -25,6 +25,7 @@ import scipy.signal as signal
 import scipy.linalg as linalg
 import seaborn as sns
 
+import cryodaq
 from pysmurf.client.base import SmurfBase
 from pysmurf.client.util.pub import set_action
 from pysmurf.client.util.tools import save_to_txt
@@ -3186,14 +3187,17 @@ class SmurfTuneMixin(SmurfBase):
         """
         Set flux ramp sawtooth rate and amplitude.
 
+        Forwards to :func:`cryodaq.tracking.set_flux_ramp` with this
+        configuration's flux ramp counter width and the trigger source the
+        ramp already has, which this leaves alone as it always did
+        (:func:`set_timing_mode` and :func:`set_ramp_start_mode` choose it).
+        Offline there is nothing to write to, and nothing is written.
+
         Flux ramp reset rate must integer divide 2.4MHz. E.g. you
         can't run with a 7kHz flux ramp rate.  If you ask for a flux
         ramp reset rate which doesn't integer divide 2.4MHz, you'll
         get the closest reset rate to your requested rate that integer
         divides 2.4MHz.
-
-        If you are not using the timing system, you can use any flux
-        ramp rate which integer divides 2.4MHz.
 
         If you are using a timing system (i.e. if
         :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.get_ramp_start_mode`
@@ -3214,9 +3218,9 @@ class SmurfTuneMixin(SmurfBase):
            and the closest achievable fraction full scale exceeds
            this will turn off the flux ramp and raise an exception.
         band : int, optional, default 2
-           The band to setup the flux ramp on.
+           The band whose digitizer rate sets the DSP clock.
         write_log : bool, optional, default False
-           Whether to write output to the log.
+           Kept for callers that pass it; nothing reads it.
 
         Raises
         ------
@@ -3225,91 +3229,14 @@ class SmurfTuneMixin(SmurfBase):
            (<2MHz) or 2) the difference between the desired fraction
            full scale and the closest achievable fraction full scale
            exceeds the `df_range` argument.
-
         """
-
-        # Disable flux ramp
-        self.flux_ramp_off(write_log=write_log)
-
-        digitizerFrequencyMHz = self.get_digitizer_frequency_mhz(band)
-        dspClockFrequencyMHz=digitizerFrequencyMHz/2
-
-        desiredRampMaxCnt = ((dspClockFrequencyMHz*1e3)/
-            (reset_rate_khz)) - 1
-        rampMaxCnt = np.floor(desiredRampMaxCnt)
-
-        resetRate = (dspClockFrequencyMHz * 1e6) / (rampMaxCnt + 1)
-
-        HighCycle = 5 # not sure why these are hardcoded
-        LowCycle = 5
-        rtmClock = (dspClockFrequencyMHz * 1e6) / (HighCycle + LowCycle + 2)
-        trialRTMClock = rtmClock
-
-        fullScaleRate = fraction_full_scale * resetRate
-        desFastSlowStepSize = (fullScaleRate * 2**self.num_flux_ramp_counter_bits) / rtmClock
-        trialFastSlowStepSize = round(desFastSlowStepSize)
-        FastSlowStepSize = trialFastSlowStepSize
-
-        trialFullScaleRate = trialFastSlowStepSize * trialRTMClock / (2**self.num_flux_ramp_counter_bits)
-
-        trialResetRate = (dspClockFrequencyMHz * 1e6) / (rampMaxCnt + 1)
-        trialFractionFullScale = trialFullScaleRate / trialResetRate
-        fractionFullScale = trialFractionFullScale
-        diffDesiredFractionFullScale = np.abs(trialFractionFullScale -
-            fraction_full_scale)
-
-        self.log(
-            f"Percent full scale = {100 * fractionFullScale:0.3f}%",
-            self.LOG_USER)
-
-        if diffDesiredFractionFullScale > df_range:
-            raise ValueError(
-                "Difference from desired fraction of full scale " +
-                f"exceeded! {diffDesiredFractionFullScale} " +
-                f"vs acceptable {df_range}.")
-            self.log(
-                "Difference from desired fraction of full scale " +
-                f"exceeded!  P{diffDesiredFractionFullScale} vs " +
-                f"acceptable {df_range}.",
-                self.LOG_USER)
-
-        if rtmClock < 2e6:
-            raise ValueError(
-                "RTM clock rate = " +
-                f"{rtmClock*1e-6} is too low " +
-                "(SPI clock runs at 1MHz)")
-            self.log(
-                "RTM clock rate = " +
-                f"{rtmClock * 1e-6} is too low " +
-                "(SPI clock runs at 1MHz)",
-                self.LOG_USER)
+        if self.offline:
+            self.log('OFFLINE: not setting the flux ramp up', self.LOG_INFO)
             return
-
-        FastSlowRstValue = np.floor((2**self.num_flux_ramp_counter_bits) *
-            (1 - fractionFullScale)/2)
-
-        PulseWidth = 64
-        DebounceWidth = 255
-        RampSlope = 0
-        ModeControl = 0
-        EnableRampTrigger = 1
-
-        self.set_low_cycle(LowCycle, write_log=write_log)
-        self.set_high_cycle(HighCycle, write_log=write_log)
-        self.set_ramp_max_cnt(rampMaxCnt, write_log=write_log)
-        self.set_pulse_width(PulseWidth, write_log=write_log)
-        self.set_debounce_width(DebounceWidth, write_log=write_log)
-        self.set_ramp_slope(RampSlope, write_log=write_log)
-        self.set_mode_control(ModeControl, write_log=write_log)
-        self.set_fast_slow_step_size(FastSlowStepSize, write_log=write_log)
-        self.set_fast_slow_rst_value(FastSlowRstValue, write_log=write_log)
-        self.set_enable_ramp_trigger(EnableRampTrigger, write_log=write_log)
-        # If RampStartMode is 0x1, using timing system, which
-        # overrides internal triggering.  Must select one of the
-        # available ramp rates programmed into the timing system using
-        # the set_ramp_rate routine.
-        if self.get_ramp_start_mode() == 1:
-            self.set_ramp_rate(reset_rate_khz, write_log=write_log)
+        cryodaq.tracking.set_flux_ramp(self._session, reset_rate_khz, fraction_full_scale,
+                                       counter_bits=self.num_flux_ramp_counter_bits,
+                                       df_range=df_range, band=band,
+                                       trigger_source=cryodaq.tracking.trigger_source(self._session))
 
     def get_fraction_full_scale(self):
         """
@@ -3555,6 +3482,16 @@ class SmurfTuneMixin(SmurfBase):
             tone_power = self._amplitude_scale[band]
             self.log('No tone_power given. Using value in config ' +
                      f'file: {tone_power}')
+
+        # A background ADC calibration left running re-converges on the first
+        # tones of the scan and steps the response by whole channels.
+        if self.platform_has('adc_calibration.frozen'):
+            frozen = int(self.get_adc_cal_frozen())
+            if not (frozen >> band) & 1:
+                self.log(f'WARNING: band {band}: the RF-ADC background calibration is not '
+                         f'frozen (CalFrozen=0x{frozen:02X}); the first channels of '
+                         'this sweep may step. setup(force_configure=True) trains and '
+                         'freezes it.', self.LOG_ERROR)
 
         self.log(f'Sweeping across frequencies {start_freq + band_center}MHz to {stop_freq + band_center}MHz')
         f, resp = self.full_band_ampl_sweep(band, subband, tone_power, n_read)

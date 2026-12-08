@@ -73,6 +73,15 @@ whole, not field by field. A key nobody sets and the default leaves ``null`` is 
 may not contain a ``.``: the dot is how a value is addressed (``bands.4.att_uc``
 below), so ``a.b: 1`` is refused -- nest it as ``a: {b: 1}``.
 
+A key is a word or an integer, written one way. An integer key is read as its
+decimal text (``4:`` is ``'4'``, the band's number as a dotted path spells it),
+and a key of any other kind (``4.5:``, ``yes:``, ``~:``) or the same key under
+two spellings (``4:`` beside ``'4':``, or ``'04'``) is refused where the loader
+can see it. YAML itself merges some of these before any check runs -- ``1:``
+beside ``true:`` or ``1.0:``, or one key written twice -- and a file that does
+so is not supported: it resolves to whichever entry the parser kept, with no
+refusal.
+
 Usage
 -----
 
@@ -97,12 +106,14 @@ What ``setup()`` does
 ``setDefaults`` process, which ``set_defaults_pv()`` runs alone): the server
 loads the register layers it was started with and, on a carrier with
 converter cards, resets the converters before the load and checks their links
-after it. That leaves every firmware register at the population's default.
+after it; then it routes the timing system's trigger to the flux ramp and, on a
+carrier with an RTM, resets the RTM. That leaves every firmware register at
+the population's default.
 The layers are the server's, not the client's, so a server that reports the
 procedure has already run -- started with ``--configure``, or set up before --
 is not made to run it again unless ``force_configure=True``.
 ``setup()`` then writes this file's per-band values over those defaults,
-routes the triggers, sets the flux ramp up, turns the stream on, sets the
+sets the flux ramp up, turns the stream on, sets the
 processor's payload size and channel mask, zeroes the detector biases, sets
 the cryostat card's amplifier defaults where a card is present, and selects
 the timing reference. It returns ``False``, saying why, when the server

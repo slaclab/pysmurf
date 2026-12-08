@@ -8,7 +8,8 @@
 # Description:
 #    What this platform contributes to the server's rogue tree: the firmware's
 #    top level built for the transport in hand, and the configuration procedure
-#    -- converters reset, register layers loaded, serial links checked -- as a
+#    -- converters reset, register layers loaded, serial links checked, the
+#    flux ramp's trigger routed, the RTM reset -- as a
 #    process on the tree -- and a passive eye scan of each bay's receive lanes.
 #    The register map beside this module is data a client reads without rogue;
 #    this is the server's half of the platform, and the one place its rogue code
@@ -31,7 +32,7 @@ from typing import Any, Callable, Dict, List, Sequence, Tuple
 import pyrogue as pr
 
 from cryodaq._errors import ConnectError
-from cryodaq.platform import amc
+from cryodaq.platform import _umux_support, amc
 from cryodaq.server._setup import PlatformSupport, Setup, StepError, load_layers
 
 __all__ = ['AmcSupport', 'AmcSetup', 'RxEyeScan']
@@ -40,7 +41,7 @@ _log = logging.getLogger(__name__)
 
 
 class AmcSetup(Setup):
-    """The AMC carrier's procedure: converters reset, layers loaded, links checked.
+    """The AMC carrier's procedure: converters reset, layers loaded, links checked, triggers routed, RTM reset.
 
     The carrier's converters sit on AMC cards behind JESD links. A bay is
     populated when its front end (``MicrowaveMuxCore[bay]``) is on the tree;
@@ -65,7 +66,9 @@ class AmcSetup(Setup):
                 ('reset DACs', self.reset_dacs),
                 ('arm eye scan', self.arm_eye_scan),
                 ('load layers', lambda: load_layers(root, self.layers)),
-                ('check elastic buffers', self.check_elastic_buffers))
+                ('check elastic buffers', self.check_elastic_buffers),
+                ('route triggers', lambda: _umux_support.route_triggers(root, amc.CARRIER)),
+                ('reset RTM', lambda: _umux_support.reset_rtm(root)))
 
     def run_steps(self) -> None:
         # The load runs the firmware's link check too, so the procedure's

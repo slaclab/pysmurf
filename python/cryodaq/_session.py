@@ -43,6 +43,7 @@ import logging
 import math
 import os
 import re
+import struct
 import threading
 import time
 import dataclasses
@@ -308,6 +309,135 @@ def endpoint_of(target: str) -> Tuple[str, int]:
 # the session
 # --------------------------------------------------------------------------
 
+# How rogue names a register's type: an integer of some width, a float, a bool,
+# a string, a local variable's Python type, or an array of a NumPy dtype with
+# its shape. The type is what a client can see of a register's shape over the
+# link; what it holds is not read for this.
+_INTEGER_TYPE = re.compile(r'(?:U?Int\d*|int)$')
+_FLOAT_TYPE = re.compile(r'(?:Float\d*|Double|float)$')
+_ARRAY_TYPE = re.compile(r'(?P<dtype>[a-z]+\d*)\(\d+,\)$')
+# The struct code of each float width rogue packs a register with (its Float, Float16 and
+# Double models); a Python float is 64 bits, so only the narrower ones can round.
+_FLOAT_FORMAT = {'Float16': 'e', 'Float32': 'f'}
+# One element of an array register is written as a scalar of its dtype's kind.
+_ELEMENT_TYPE = {'int': 'Int', 'uint': 'Int', 'float': 'Float', 'bool': 'Bool'}
+
+
+def coerce(type_str: str, value: Any, *, index: int = -1, name: str = '') -> Any:
+    """``value`` as the register of type ``type_str`` takes it.
+
+    rogue writes a register only from a value of the register's own Python
+    type -- an integer register refuses a float, even a whole one, and a NumPy
+    integer; an array register refuses an array of another dtype and a list
+    register refuses an array -- while a value reaches the session as whatever
+    produced it: a configuration file's number, a NumPy result, a list built
+    in a loop. This converts where the value is kept and refuses where it
+    would not be, so that what the register holds afterwards is the value
+    asked for or nothing.
+
+    Parameters
+    ----------
+    type_str : str
+        The register's type as rogue names it: ``'UInt16'``, ``'Float64'``,
+        ``'Bool'``, ``'list'``, ``'uint32(512,)'``, ...
+    value : object
+        What is to be written.
+    index : int, optional
+        For an array register, the element written; the whole array by default.
+    name : str, optional
+        What to call the register in a refusal.
+
+    Returns
+    -------
+    object
+        The value in the register's type; ``value`` itself where the type is
+        not one this knows, or a string, which rogue takes as given.
+
+    Raises
+    ------
+    TypeError
+        A fraction for an integer register, a non-sequence for an array.
+    ValueError
+        A value the register's width -- an array's dtype, a 32-bit float's 24
+        bits of mantissa -- cannot hold exactly.
+    """
+    what = name or type_str
+    array = _ARRAY_TYPE.match(type_str)
+    if array and index < 0:
+        return _as_array(array.group('dtype'), value, what)
+    if array:
+        dtype = array.group('dtype')
+        kind = dtype.rstrip('0123456789')                  # 'float32' -> 'float', '32'
+        type_str = _ELEMENT_TYPE.get(kind, kind.capitalize()) + dtype[len(kind):]
+    if isinstance(value, str):
+        return value                                        # a label, or a string register's value
+    if hasattr(value, 'dtype') and getattr(value, 'shape', None) == ():
+        value = value.item()                                # a NumPy scalar, as the Python number it is
+    if type_str == 'list':
+        return value if isinstance(value, list) else list(value)
+    if type_str in ('Bool', 'bool'):
+        return _as_bool(value, what)
+    if isinstance(value, bool):
+        return value                                        # rogue takes a bool for a number
+    if _INTEGER_TYPE.match(type_str):
+        return _as_integer(value, what)
+    if _FLOAT_TYPE.match(type_str):
+        return _as_float(value, _FLOAT_FORMAT.get(type_str), what)
+    return value                                            # a type this does not know: rogue judges it
+
+
+def _as_array(dtype: str, value: Any, what: str) -> Any:
+    """``value`` as a NumPy array of ``dtype``, if every element survives the cast."""
+    import numpy as np
+    if isinstance(value, (str, bytes)) or not hasattr(value, '__len__'):
+        raise TypeError(f"{what} takes a sequence; got {value!r}")
+    given = np.asarray(value)
+    cast = given.astype(dtype)
+    if not np.array_equal(given, cast):
+        raise ValueError(f"{what} cannot hold {value!r} exactly")
+    return cast
+
+
+def _as_bool(value: Any, what: str) -> bool:
+    """``value`` as a bool: a bool, or a number that is 0 or 1."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    raise TypeError(f"{what} takes a boolean; got {value!r}")
+
+
+def _as_integer(value: Any, what: str) -> int:
+    """``value`` as an int: an int, or a float that is whole."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    raise TypeError(f"{what} takes an integer; got {value!r}")
+
+
+def _as_float(value: Any, code: Optional[str], what: str) -> float:
+    """``value`` as a float the register holds exactly.
+
+    ``code`` is the struct code of a register narrower than a Python float
+    (``_FLOAT_FORMAT``), or None for one as wide. A value can round in two
+    places -- an integer past a float's 53 bits, and the narrower register's
+    width, which rogue packs with ``struct`` -- so the value is taken through
+    both and refused unless it comes back unchanged. NaN is taken as given.
+    """
+    if not isinstance(value, (int, float)):
+        raise TypeError(f"{what} takes a number; got {value!r}")
+    try:
+        held = float(value)
+        if code is not None and not math.isnan(held):
+            held = struct.unpack(code, struct.pack(code, held))[0]
+    except OverflowError:                                   # too large for the float, or for the width
+        raise ValueError(f"{what} cannot hold {value!r} exactly") from None
+    if held != value and not math.isnan(held):
+        raise ValueError(f"{what} cannot hold {value!r} exactly")
+    return float(value)
+
+
 class Session:
     """A rogue client on one readout system, and the names that reach into it.
 
@@ -429,7 +559,7 @@ class Session:
             raise UnresolvedName(name, pattern=path, reason=f"a {kind}; use call() or node()")
         return self._at(path, name).get(index=index)
 
-    def set(self, name: str, value: Any, *, index: int = -1) -> None:
+    def set(self, name: str, value: Any, *, index: int = -1, convert: bool = True) -> None:
         """Write the value a semantic name reaches.
 
         The write is verified and waited for, which is what rogue does unasked;
@@ -440,16 +570,28 @@ class Session:
         name : str
             e.g. ``band[4].tone.amplitude``.
         value : object
-            What to write. A string written to an enumerated register is taken
-            as one of its labels.
+            What to write, in whatever Python or NumPy type it arrives: it is
+            given to the register as the register's own type (`coerce`). A
+            string written to an enumerated register is taken as one of its
+            labels.
         index : int
             For a register that is an array, the element to write.
+        convert : bool
+            Convert the value to the register's type first (the default). A
+            caller that already holds the value in that type -- an array built
+            with the register's dtype, written many times over -- passes
+            ``False`` to skip the conversion; rogue then refuses a value of
+            another type.
 
         Raises
         ------
         UnresolvedName
             If the name is not a value in this tree, or is one this tree
             declares read-only.
+        TypeError, ValueError
+            If the value is not one the register can hold -- a fraction for
+            an integer register, a negative for an unsigned array -- rather
+            than writing what it would round or wrap to.
         """
         path, kind = self.pmap.entry(name)
         if kind != platform.VALUE:
@@ -460,6 +602,8 @@ class Session:
         if isinstance(value, str) and getattr(node, 'enum', None):
             node.setDisp(value, index=index)
         else:
+            if convert:
+                value = coerce(str(getattr(node, 'typeStr', '')), value, index=index, name=name)
             node.set(value, index=index)
 
     def call(self, name: str, *args: Any, wait: Optional[float] = None,

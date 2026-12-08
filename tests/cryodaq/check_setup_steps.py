@@ -28,11 +28,13 @@
 #-----------------------------------------------------------------------------
 
 import argparse
+import contextlib
 import logging
 import os
 import pathlib
 import re
 import sys
+import threading
 import types
 
 sys.path.insert(0, os.path.join(
@@ -52,7 +54,8 @@ def setup_module():
 
     The base module imports pyrogue to subclass its Process; the steps do not
     use it. Where rogue is not installed a stand-in module with the names the
-    class statements need is put in its place, and the modules are loaded by
+    class statements need -- and rogue's ``Start``, for the check that orders
+    the in-progress flag before it -- is put in its place, and the modules are loaded by
     file so that the server package's own import of the rest of rogue is not
     triggered. Each platform's procedure lives in its `support` module beside its
     map; those are loaded the same way, and the base module gets them as
@@ -68,6 +71,16 @@ def setup_module():
         class Process:
             def __init__(self, *a, **k):
                 pass
+
+            def _startProcess(self):
+                # As rogue's: under its lock, a worker thread unless one is running.
+                with self._lock:
+                    if self.Running.value() is False:
+                        self._runEn = True
+                        self._thread = threading.Thread(target=self._run)
+                        self._thread.start()
+                    else:
+                        self._log.warning('Process already running!')
 
         def yamlToData(stream='', fName=None):
             # Enough of rogue's reader for the top-level keys the check reads.
@@ -188,6 +201,17 @@ class StandInRoot(Node):
     def getNode(self, path):
         return self.by_path.get(path)
 
+    @contextlib.contextmanager
+    def updateGroup(self, period=0):
+        self.log.append(('update_group', 'enter', period))
+        try:
+            yield
+        finally:
+            self.log.append(('update_group', 'exit'))
+
+    def waitOnUpdate(self):
+        self.log.append(('wait_on_update',))
+
 
 class RfmcCarrierCore(Node):
     """The RFMC's carrier core stood in for: the three bring-up helpers its class adds.
@@ -289,6 +313,19 @@ class Status:
         self.JesdStatus = Flag()
 
 
+STOOD_IN_TRAINING_LEVEL = {0: 500, 3: 20}
+
+
+def firmware_train_adc_cal(top):
+    """The package's `train_adc_cal` stood in for: records its call against the top level it was given.
+
+    Returns a training level per band as the public function does (one band above
+    the firmware's default Threshold of 416, one below), so the step's logging of
+    it runs."""
+    top.tree.log.append(('call', 'TrainAdcCal', top.path))
+    return dict(STOOD_IN_TRAINING_LEVEL)
+
+
 def procedure(_setup, stem, layers=('a.yml',)):
     """A platform's procedure object, built without rogue; `attach` puts it on a tree."""
     cls = getattr(_setup, stem).__dict__[f"{stem.capitalize()}Setup"]
@@ -301,7 +338,15 @@ def procedure(_setup, stem, layers=('a.yml',)):
     setup.given_status = Status()
     if stem == 'rfmc':
         setup.lmk_config = lambda: '<lmk file>'
-    # rogue's step counters, stood in for.
+        # The firmware package's train-and-freeze procedure, stood in for: the
+        # package is not importable here, and what it does inside is its own.
+        # The stand-in records the one call, on the tree of the top level it is
+        # handed, as the procedure's own nodes would.
+        setup.firmware_train_adc_cal = lambda: firmware_train_adc_cal
+    # rogue's process variables, stood in for: the update-group period the runner
+    # reads, the running flag it writes, the step counters.
+    setup.UpdatePeriod = Flag(0.0)
+    setup.Running = Flag(False)
     setup.progress = []
     setup.setTotalSteps = lambda n: setup.progress.append(('total', n))
     setup.incrementSteps = lambda: setup.progress.append('step')
@@ -388,7 +433,11 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
     reset pulse on every band the build carries -- with every wait bounded, the
     backplane routed to the receiver's crossbar output, the tile groups the
     firmware uses, and polling off throughout. The firmware's final health
-    check is left out, as the carrier's was.
+    check is left out, as the carrier's was; the flux ramp's trigger is routed
+    and the RTM's CPLD reset after the load, as on the carrier. After that, the firmware's own
+    train-and-freeze of the converter's background calibration (the package's
+    `train_adc_cal`, run on this tree's top level, stood in for here) and a
+    read-back of the freeze it left with the training level it returned.
 
     The two lines of the firmware synchronise different ADC tile groups, and the
     procedure tells them apart by the major version the board reports: version
@@ -403,6 +452,9 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
     bands = {rfmc.FIRMWARE_BAND_MASK: 0xFF}
     bands.update({f'{rfmc.BAND.format(band=b)}.enable': True for b in range(8)})
     dsp_resets = [('set', rfmc.DSP_RESET.format(band=b), v) for b in range(8) for v in (1, 0)]
+    cal_frozen = f'{rfmc.ADC_CALIBRATION}.CalFrozen'
+    threshold = f'{rfmc.ADC_CALIBRATION}.Threshold'
+    bands.update({cal_frozen: 0xFF, threshold: 416})
     for version, adc_tiles in ((0x01020000, 0xF), (0x02000000, 0x5)):
         _setup, root = tree('rfmc', dict(bands, **{'AMCc.PollEn': True, fpga_version: version}))
         setup = procedure(_setup, 'rfmc', layers=('d.yml',))
@@ -425,14 +477,26 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
             ('call', f'{rfdc}.Mts.SyncDacTiles'),
             ('call', f'{rfdc}.Mts.SyncAdcTiles'),
             ('load', 'd.yml'),
+            # The flux ramp's trigger routed on this tree's own timing device (the
+            # package's defaults layer carries the same values; the procedure states them).
+            ('set', rfmc.CARRIER.EVR_CHANNEL_DEST_TYPE.format(evr_channel=0), 'All'),
+            ('set', rfmc.CARRIER.EVR_CHANNEL_DEST_SEL.format(evr_channel=0), 0),
+            ('set', rfmc.CARRIER.EVR_TRIGGER_WIDTH.format(evr_trigger=0), 10),
+            ('set', rfmc.CARRIER.EVR_TRIGGER_ENABLE.format(evr_trigger=0), True),
+            ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[0].TriggerHwArm', 0),
+            ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm', 0),
+            ('call', 'AMCc.FpgaTopLevel.AppTop.AppCore.RtmCryoDet.resetRtm'),   # the RTM's CPLD reset, its registers rewritten
             ('call', 'AMCc.CountReset'),
             ('get', rfmc.FIRMWARE_BAND_MASK),                        # which bands the build carries
         ] + dsp_resets + [                                           # one dspReset pulse per band
+            ('call', 'TrainAdcCal', rfmc.FPGA),                      # the package's own, on this tree's top level
+            ('get', cal_frozen),                                     # what it left frozen, for the log
+            ('get', threshold),                                      # what the training level it returned is judged against
             ('set', 'AMCc.PollEn', True),
         ]
         assert root.log == expected, f'version 0x{version:08x}:\n' + '\n'.join(f'  {e}' for e in root.log)
         assert load.loads == [('d.yml',)]
-        assert setup.progress == [('total', 10)] + ['step'] * 10, setup.progress
+        assert setup.progress == [('total', 13)] + ['step'] * 13, setup.progress
         # The RFMC has no JESD links and never touches a verdict.
         assert setup.status.JesdStatus.values == []
     # A reset that does not come back, a clock that does not lock, no clock
@@ -461,6 +525,37 @@ def check_the_rfmc_sequence_is_the_firmwares_own():
             raise AssertionError(f'{step} did not fail')
         assert not [e for e in root.log if e[0] == 'load'], f'{step} failed and the layers were still loaded'
         assert root.log[-1] == ('set', 'AMCc.PollEn', True), f'polling was not restored after {step} failed'
+
+
+def check_the_rfmc_freeze_step_is_the_packages_public_function():
+    """The step's procedure is `rfmc_cryo_det.train_adc_cal` itself, handed the top level as is.
+
+    The firmware package (v1.6.1 / v2.1.1 on) exports the train-and-freeze
+    procedure as a function of the `FpgaTopLevel` device of any tree, returning
+    the training level per band; the step takes that function and nothing else,
+    so a package without it is the step's failure, not a silent fallback. The
+    package is stood in for here, as a module.
+    """
+    _setup, _ = tree('rfmc', {})
+    resolve = _setup.rfmc.RfmcSetup.firmware_train_adc_cal
+    package = types.ModuleType('rfmc_cryo_det')
+    package.train_adc_cal = lambda top_level: {0: 500}
+    saved = sys.modules.get('rfmc_cryo_det')
+    try:
+        sys.modules['rfmc_cryo_det'] = package
+        assert resolve() is package.train_adc_cal
+        del package.train_adc_cal
+        try:
+            resolve()
+        except ImportError:
+            pass
+        else:
+            raise AssertionError('a package without train_adc_cal was accepted')
+    finally:
+        if saved is None:
+            sys.modules.pop('rfmc_cryo_det', None)
+        else:
+            sys.modules['rfmc_cryo_det'] = saved
 
 
 def check_the_rfmc_dsp_reset_covers_only_built_and_enabled_bands():
@@ -508,14 +603,29 @@ def check_the_carrier_sequence_is_the_witnessed_one():
     assert [e[2] for e in dac_resets] == [1] * 4 + [0] * 4, dac_resets
     # Both layers in one load, after the resets; the links read after the load.
     assert loads == [('d.yml', 's.yml')], loads
-    sets = [e for e in log if e[0] == 'set']
-    assert sets[-1] == dac_resets[-1], f"something was written after the converter resets: {sets[-1]}"
     reads = [c for c in calls if c.endswith('JesdRx.ReadDevice')]
     assert len(reads) == 2, f"{len(reads)} device reads for two bays"
-    # The order, as a sequence of kinds: read, every reset write, the one load, the link reads.
-    kinds = [e[0] if e[0] != 'call' else ('read_all' if e[1] == 'AMCc.ReadAll' else 'link_read')
+    # After the links are judged: the flux ramp's trigger routed (timing channel 0
+    # selecting every destination, trigger 0 wide enough to be seen and enabled,
+    # both bays' acquisition triggers disarmed), then the RTM reset by the
+    # firmware's own command. Nothing else is written after the converter resets.
+    routed = [e for e in log if e[0] == 'set' and ('EvrV2' in e[1] or 'TriggerHwArm' in e[1])]
+    evr = amc.CARRIER
+    assert routed == [('set', evr.EVR_CHANNEL_DEST_TYPE.format(evr_channel=0), 'All'),
+                      ('set', evr.EVR_CHANNEL_DEST_SEL.format(evr_channel=0), 0),
+                      ('set', evr.EVR_TRIGGER_WIDTH.format(evr_trigger=0), 10),
+                      ('set', evr.EVR_TRIGGER_ENABLE.format(evr_trigger=0), True),
+                      ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[0].TriggerHwArm', 0),
+                      ('set', 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm', 0)], routed
+    assert calls[-1] == 'AMCc.FpgaTopLevel.AppTop.AppCore.RtmCryoDet.resetRtm', calls[-1]
+    sets = [e for e in log if e[0] == 'set']
+    assert sets[-len(routed):] == routed and len(sets) == len(enables) + len(dac_resets) + len(routed), sets
+    # The order, as a sequence of kinds: read, every reset write, the one load, the
+    # link reads, the trigger routing, the RTM reset.
+    kinds = [e[0] if e[0] != 'call' else {'AMCc.ReadAll': 'read_all'}.get(e[1], 'link_read' if 'Jesd' in e[1] else 'rtm_reset')
              for e in log]
-    expected = ['read_all'] + ['set'] * (len(enables) + len(dac_resets)) + ['load'] + ['link_read'] * 2
+    expected = (['read_all'] + ['set'] * (len(enables) + len(dac_resets)) + ['load'] + ['link_read'] * 2 +
+                ['set'] * len(routed) + ['rtm_reset'])
     assert kinds == expected, kinds
 
 
@@ -527,8 +637,11 @@ def check_the_carrier_skips_an_unpopulated_bay():
     with StoodInLoad(_setup) as load:
         run_on(procedure(_setup, 'amc'), root)
     touched = {e[1] for e in root.log if e[0] in ('set', 'call')}
-    # Bay 1's devices are MicrowaveMuxCore[1] and AppTopJesd[1]; DAC 1 of bay 0 is not.
-    assert not [p for p in touched if '[1].' in p], touched
+    # Bay 1's devices are MicrowaveMuxCore[1] and AppTopJesd[1]; DAC 1 of bay 0 is
+    # not, and nor is the carrier's acquisition mux for bay 1, disarmed whether or
+    # not a card is in the bay.
+    assert not [p for p in touched if '[1].' in p and 'DaqMuxV2' not in p], touched
+    assert 'AMCc.FpgaTopLevel.AppTop.DaqMuxV2[1].TriggerHwArm' in touched
     assert [e for e in root.log if e[0] == 'set' and 'dacReset' in e[1]], 'bay 0 was not reset'
     assert load.loads == [('a.yml',)]
 
@@ -563,12 +676,14 @@ def check_the_carrier_arms_the_eye_scan_before_the_load():
     assert touched and not [p for p in touched if 'AppTopJesd[1]' in p], touched
 
 
-def check_the_platform_without_links_loads_the_layers_alone():
+def check_the_platform_without_links_loads_the_layers_then_routes_the_triggers():
     log, loads = run_procedure('rfsoc')
     assert loads == [('a.yml',)], loads
     calls = [e[1] for e in log if e[0] == 'call']
-    assert calls == ['AMCc.ReadAll'], calls
-    assert not [e for e in log if e[0] == 'set'], 'the platform without converter cards wrote a register'
+    assert calls == ['AMCc.ReadAll'], f"{calls}: no converters to reset, no RTM to reset"
+    sets = [e for e in log if e[0] == 'set']
+    assert len(sets) == 6 and all('EvrV2' in e[1] or 'TriggerHwArm' in e[1] for e in sets), sets
+    assert log.index(sets[0]) > log.index(('load', 'a.yml')), 'the triggers were routed before the layers loaded'
 
 
 def check_the_link_check_judges_lanes_as_witnessed():
@@ -722,6 +837,91 @@ def check_a_load_that_keeps_failing_reports_the_loaders_last_message():
         assert root.LoadConfigProcess.started == [d, d], 'a Done on the second try did not end the load'
 
 
+def check_the_procedure_stays_in_progress_until_the_update_pass_is_over():
+    """The steps run in one update group; the in-progress flag drops only after the group's updates are processed.
+
+    The read-all and the layers' load queue every variable they touched, and
+    every link variable depending on one, as a single group when the steps
+    end; rogue's update thread then holds the server for as long as that
+    takes, every request waiting behind it. So the wait for that pass (rogue's
+    barrier, outside the group as rogue requires) comes before the flag a
+    client waits on, on every platform.
+    """
+    rfmc_version = {f'{rfmc.CARRIER.CARRIER}.AxiVersion.FpgaVersion': 0x02010000}
+    for stem, values in (('amc', aligned_lanes({})), ('rfmc', rfmc_version)):
+        _setup, root = tree(stem, values)
+        setup = attach(procedure(_setup, stem), root)
+        status = setup.status
+        status.ConfiguringInProgress.set = lambda v, root=root: root.log.append(('in_progress', v))
+        setup.Running.set = lambda v, root=root: root.log.append(('running', v))
+        setup.Message = types.SimpleNamespace(setDisp=lambda v, root=root: root.log.append(('message', v)))
+        setup.setProgress = lambda p: None
+        with StoodInLoad(_setup):
+            setup._run()
+        log = root.log
+        kinds = [e[0] for e in log]
+        assert kinds.count('wait_on_update') == 1, f"{stem}: waits {kinds.count('wait_on_update')}"
+        enter, wait = kinds.index('update_group'), kinds.index('wait_on_update')
+        exit_ = len(kinds) - 1 - kinds[::-1].index('update_group')
+        assert log[enter] == ('update_group', 'enter', 0.0) and log[exit_] == ('update_group', 'exit'), (log[enter], log[exit_])
+        # Every step's register traffic, and the verdict, inside the group; the wait outside it.
+        assert enter < kinds.index('call') and exit_ > len(kinds) - 1 - kinds[::-1].index('call'), stem
+        assert exit_ < wait, f"{stem}: the wait is inside the update group"
+        assert log.index(('message', 'Done')) < wait < log.index(('in_progress', False)), f"{stem}: {kinds}"
+        assert kinds.index('in_progress') < enter, f"{stem}: configuring reported only after the group opened"
+        # Both flags a client may wait on -- rogue's Running (the session's call) and the
+        # procedure's own -- rise before the group and fall only after the wait.
+        assert log.index(('running', True)) < kinds.index('in_progress') and wait < log.index(('running', False)), \
+            f"{stem}: {[e for e in log if e[0] in ('running', 'in_progress', 'wait_on_update')]}"
+        assert status.SystemConfigured.values[-1] is True
+
+    # A barrier that raises: the steps succeeded, but the quiet server the flag promises
+    # did not come -- reported unconfigured, the cause in Message, the flag still dropping.
+    _setup, root = tree('amc', aligned_lanes({}))
+    setup = attach(procedure(_setup, 'amc'), root)
+    setup.Message = types.SimpleNamespace(setDisp=lambda v, root=root: root.log.append(('message', v)))
+    setup.setProgress = lambda p: None
+
+    def failing_barrier():
+        raise RuntimeError('stood-in barrier failed')
+    root.waitOnUpdate = failing_barrier
+    with StoodInLoad(_setup):
+        setup._run()
+    messages = [e[1] for e in root.log if e[0] == 'message']
+    assert messages[-1] == 'Error: the wait for the update pass failed: stood-in barrier failed', messages
+    assert setup.status.SystemConfigured.values == [False, True, False], setup.status.SystemConfigured.values
+    assert setup.status.ConfiguringInProgress.values == [True, False], setup.status.ConfiguringInProgress.values
+
+
+def check_start_raises_the_in_progress_flag_before_it_returns():
+    """``Start`` raises the in-progress flag in the request itself, before the worker thread exists.
+
+    rogue raises ``Running`` in the worker thread, after ``Start`` has
+    returned, so a client that starts the procedure and polls the flag at once
+    could read it down and take the previous run's verdict for this one's. The
+    flag is up when the request is answered and still up when the worker
+    starts; a ``Start`` on a procedure already running touches nothing.
+    """
+    _setup, root = tree('amc', aligned_lanes({}))
+    setup = attach(procedure(_setup, 'amc'), root)
+    status = setup.status
+    # rogue's own process state, stood in for: the lock Start takes and the log it warns to.
+    setup._lock = threading.Lock()
+    setup._log = logging.getLogger('check_setup_steps')
+    seen, started = [], threading.Event()
+    setup._run = lambda: (seen.append(status.ConfiguringInProgress.value()), started.set())
+    setup._startProcess()
+    assert status.ConfiguringInProgress.values == [True], 'Start returned with the flag down'
+    assert started.wait(5), 'the worker thread did not start'
+    setup._thread.join(5)
+    assert seen == [True], 'the worker found the flag down'
+    # A Start while the procedure runs: rogue declines to start another, and the flag is not touched.
+    setup.Running.set(True)
+    del status.ConfiguringInProgress.values[:]
+    setup._startProcess()
+    assert status.ConfiguringInProgress.values == [], 'a Start on a running procedure touched the flag'
+
+
 def check_a_failing_step_ends_the_procedure_unconfigured():
     """A step that raises leaves SystemConfigured false and its message in Message; the links' verdict follows."""
     _setup, root = tree('amc', aligned_lanes({}))
@@ -743,7 +943,7 @@ def check_a_failing_step_ends_the_procedure_unconfigured():
     setup.Message = Message()
     setup.setProgress = lambda p: None
     with StoodInLoad(_setup, fail=True):
-        setup._process()
+        setup._configure()
     assert status.SystemConfigured.values == [False, False], status.SystemConfigured.values
     assert status.ConfiguringInProgress.values == [True, False]
     # The carrier reports its links unlocked when a step fails, locked when the run ends well.
@@ -754,7 +954,7 @@ def check_a_failing_step_ends_the_procedure_unconfigured():
     # a client waiting on the flag then reads.
     assert order.index('message') < order.index('in_progress_false'), order
     with StoodInLoad(_setup):
-        setup._process()
+        setup._configure()
     assert status.SystemConfigured.values[-1] is True
     assert status.JesdStatus.values == [_setup.amc.AmcSetup.JESD_UNLOCKED, _setup.amc.AmcSetup.JESD_LOCKED], status.JesdStatus.values
     assert Message.text == 'Done', Message.text
@@ -773,8 +973,8 @@ def check_a_failing_step_ends_the_procedure_unconfigured():
     else:
         raise AssertionError('a failing read was not reported')
     assert again.status.JesdStatus.values == [_setup.amc.AmcSetup.JESD_LOCKED, _setup.amc.AmcSetup.JESD_UNLOCKED], again.status.JesdStatus.values
-    # Five steps declared each run; the good run stepped through all five, the bad one through none.
-    assert again.progress == [('total', 5)] + ['step'] * 5 + [('total', 5)], again.progress
+    # Seven steps declared each run; the good run stepped through all seven, the bad one through none.
+    assert again.progress == [('total', 7)] + ['step'] * 7 + [('total', 7)], again.progress
     # A firmware without the health check has a status of 'Not found', which the outcome leaves alone.
     old = procedure(_setup, 'amc')
     old.given_status.JesdStatus = Flag(_setup.amc.AmcSetup.JESD_NOT_FOUND)

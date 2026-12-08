@@ -3,11 +3,6 @@
 command module
 ==============
 
-cryo_card
----------
-.. automodule:: pysmurf.client.command.cryo_card
-    :members:
-
 smurf_atca_monitor
 ------------------
 .. automodule:: pysmurf.client.command.smurf_atca_monitor

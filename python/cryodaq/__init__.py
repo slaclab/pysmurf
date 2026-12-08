@@ -43,11 +43,12 @@
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
 
-from cryodaq import config, platform
-from cryodaq._errors import ConfigError, ConnectError, CryodaqError, UnresolvedName
+from cryodaq import config, platform, timing, tracking
+from cryodaq._errors import ConfigError, ConnectError, CryodaqError, SetupError, UnresolvedName
 from cryodaq._session import (LOG_ERROR, LOG_INFO, LOG_USER, NullPublisher,
                               Paths, Session, ValidationReport, connect,
                               endpoint_of)
+from cryodaq._setup import CONFIGURE_TIMEOUT_S, configure_server, setup
 from cryodaq.config import Resolved
 from cryodaq.platform import COMMAND, PROCESS, VALUE, PlatformMap
 
@@ -55,12 +56,14 @@ __all__ = [
     # the interface
     'connect', 'Session', 'Paths', 'ValidationReport', 'NullPublisher',
     'endpoint_of',
+    # setting a system up
+    'setup', 'configure_server', 'CONFIGURE_TIMEOUT_S', 'tracking', 'timing',
     # configuration
     'config', 'Resolved',
     # the map
     'platform', 'PlatformMap', 'VALUE', 'COMMAND', 'PROCESS',
     # errors
-    'CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError',
+    'CryodaqError', 'ConnectError', 'UnresolvedName', 'ConfigError', 'SetupError',
     # logging levels
     'LOG_ERROR', 'LOG_INFO', 'LOG_USER',
 ]

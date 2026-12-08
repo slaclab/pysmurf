@@ -38,6 +38,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import types
 import tempfile
 import warnings
 
@@ -250,13 +251,13 @@ def check_the_default_alone_is_a_complete_template_that_needs_a_site():
 
 def check_a_minimal_configuration_resolves_with_defaults_filled():
     resolved = load_mapping(minimal())
-    band = resolved.values['bands'][4]
+    band = resolved.values['bands']['4']
     assert band['feedback_enable'] == 1 and band['feedback_polarity'] == 1, 'band_default not applied'
     assert resolved.values['wiring']['pA_per_phi0'] == 9e6
     assert resolved.values['amplifier']['hemt1']['drain_dac_num'] == 31
     assert resolved.values['paths']['tune'] == '/data/smurf_data/tune'
-    assert list(resolved.values['bands']) == [4] and isinstance(list(resolved.values['bands'])[0], int)
-    assert resolved.get('bands.4.att_uc') == 12, 'a dotted path must reach an int-keyed band'
+    assert list(resolved.values['bands']) == ['4'], 'a band is keyed by its number as text'
+    assert resolved.get('bands.4.att_uc') == 12, 'a dotted path must reach the band'
     assert resolved.get('bands.5.att_uc', 'none') == 'none'
     assert resolved.provenance['wiring.R_sh'][0] == 'in-memory'
     assert resolved.provenance['wiring.pA_per_phi0'][0] == str(DEFAULT)
@@ -303,34 +304,41 @@ def check_the_schema_refuses_bad_content_naming_the_key():
         v = minimal()
         v['wiring']['bias_group_to_pair'] = {0: pair}
         refused(v, 'wiring.bias_group_to_pair.0', 'two DACs')
-    # A band is an integer 0-7 however spelled; 4.5 is not band 4, True is not
-    # band 1, and the same band under two spellings is not two bands.
-    for key in (True, 'four', -1, None):
+    # A band is an integer 0-7; 'four' and -1 are not bands.
+    for key in ('four', -1):
         v = minimal()
         v['bands'][key] = v['bands'].pop(4)
         refused(v, f"bands.{key}", '0-7')
-    # A key with a dot in it never reaches the schema: the loader refuses it.
-    for key in (4.5, '4.0'):
+    # The core's loader refuses, before the schema: a key that is neither a word
+    # nor an integer, a key with a dot in it, and the same key under two spellings.
+    for key, said in ((4.5, 'integer'), (True, 'integer'), (None, 'integer'), ('4.0', "'.'")):
         v = minimal()
         v['bands'][key] = v['bands'].pop(4)
         try:
             load_mapping(v)
         except ConfigError as e:
-            assert e.key == f"bands.{key}" and "'.'" in str(e), e
+            assert e.key == f"bands.{key}" and said in str(e), e
         else:
             raise AssertionError(f"bands.{key} was accepted")
-    v = minimal()
-    v['bands']['4'] = dict(v['bands'][4], att_uc=1)
-    refused(v, 'bands.4', 'twice')
+    for table, key in (('bands', 4), ('wiring.pic_to_bias_group', 0)):
+        v = minimal()
+        section = v['wiring'][table.split('.')[1]] if '.' in table else v[table]
+        section[str(key)] = dict(section[key], att_uc=1) if table == 'bands' else 1
+        try:
+            load_mapping(v)
+        except ConfigError as e:
+            assert e.key == f"{table}.{key}" and 'twice' in str(e), e
+        else:
+            raise AssertionError(f"{table}.{key} under two spellings was accepted")
     v = minimal()
     v['bands']['4'] = v['bands'].pop(4)
-    assert load_mapping(v).values['bands'][4]['att_uc'] == 12, 'a digit string names its band'
+    assert load_mapping(v).values['bands']['4']['att_uc'] == 12, 'a digit string names its band'
     v = minimal()
-    v['wiring']['pic_to_bias_group'] = {0: 0, '0': 1}
-    refused(v, 'wiring.pic_to_bias_group.0', 'twice')
+    v['bands']['04'] = v['bands'].pop(4)
+    assert load_mapping(v).values['bands']['4']['att_uc'] == 12, 'the schema spells a band canonically'
     v = minimal()
-    v['wiring']['bias_group_to_pair'] = {True: [1, 2]}
-    refused(v, 'wiring.bias_group_to_pair.True', '0-15')
+    v['wiring']['bias_group_to_pair'] = {'x': [1, 2]}
+    refused(v, 'wiring.bias_group_to_pair.x', '0-15')
     v = minimal()
     v['wiring']['pic_to_bias_group'] = {16: 0}
     refused(v, 'wiring.pic_to_bias_group.16', '0-15')
@@ -412,9 +420,9 @@ def check_a_layered_site_file_resolves_over_the_default():
     (d / 'slot.yaml').write_text('inherit: site.yaml\nbands:\n  4: {att_uc: 12, att_dc: 0}\n'
                                  '  5: {att_uc: 14, att_dc: 2}\n')
     resolved = load(d / 'slot.yaml')
-    assert sorted(resolved.values['bands']) == [4, 5]
-    assert resolved.values['bands'][5]['att_uc'] == 14
-    assert resolved.values['bands'][5]['lms_gain'] == 7, 'from band_default'
+    assert sorted(resolved.values['bands']) == ['4', '5']
+    assert resolved.values['bands']['5']['att_uc'] == 14
+    assert resolved.values['bands']['5']['lms_gain'] == 7, 'from band_default'
     assert resolved.provenance['bands.5.att_uc'][0].endswith('slot.yaml')
     assert resolved.provenance['wiring.R_sh'][0].endswith('site.yaml')
     # Every leaf has provenance: a value copied from band_default is credited to
@@ -427,7 +435,7 @@ def check_a_layered_site_file_resolves_over_the_default():
     (d / 'own.yaml').write_text('inherit: site.yaml\nbands:\n  4: {att_uc: 12, att_dc: 0, band_delay_us: 6.5}\n'
                                 '  5: {att_uc: 14, att_dc: 2}\n')
     resolved = load(d / 'own.yaml')
-    assert resolved.values['bands'][4]['band_delay_us'] == 6.5
+    assert resolved.values['bands']['4']['band_delay_us'] == 6.5
     assert resolved.provenance['bands.4.band_delay_us'][0].endswith('own.yaml')
     assert resolved.provenance['bands.5.band_delay_us'] == resolved.provenance['band_default.band_delay_us']
     # A layering fault is cryodaq's to refuse, unchanged by the schema.
@@ -459,8 +467,8 @@ def check_a_record_s_measured_keys_lay_over_a_file_with_a_digit_string_band_key(
     measured = plain.with_measured({'bands.4.band_delay_us': 2.448}, operation='estimate_phase_delay')
     config.write_record(measured, record, history=False)
     layered = load(d / 'site.yaml', measured_from=record)
-    assert list(layered.values['bands']) == [4], f"the bands came out {list(layered.values['bands'])}"
-    assert layered.values['bands'][4]['band_delay_us'] == 2.448 and layered.hash == measured.hash
+    assert list(layered.values['bands']) == ['4'], f"the bands came out {list(layered.values['bands'])}"
+    assert layered.values['bands']['4']['band_delay_us'] == 2.448 and layered.hash == measured.hash
     assert layered.provenance['bands.4.band_delay_us'] == (str(record.resolve()), 0)
     assert all(layered.provenance[k] == w for k, w in plain.provenance.items() if k != 'bands.4.band_delay_us'), \
         'an unmeasured key lost its file provenance'
@@ -547,9 +555,10 @@ def check_a_record_read_back_through_json_gives_the_same_properties():
     original = load_mapping(m)
     # The file and the server record are both written with sort_keys=True.
     travelled = Resolved.from_dict(json.loads(json.dumps(original.to_dict(), sort_keys=True)))
-    assert list(travelled.values['bands']) == ['4'], 'JSON did not stringify the band key; the case is moot'
+    # Keys are text through and through; the order JSON sorted them in stays.
+    assert list(travelled.values['bands']) == ['4'], 'the band key did not come back as text'
     assert list(travelled.values['wiring']['pic_to_bias_group']) == ['0', '10', '11', '2'], \
-        'the record did not come back string-sorted; the case is moot'
+        'the record did not come back text-sorted; the case is moot'
     adopted = adopt(travelled)
     assert adopted.hash == original.hash
     a, b = SmurfConfigPropertiesMixin(), SmurfConfigPropertiesMixin()
@@ -557,7 +566,7 @@ def check_a_record_read_back_through_json_gives_the_same_properties():
     b.copy_config_to_properties(adopted)
     differ = [n for n in COMPARED if hasattr(a, n) and not same(getattr(a, n), getattr(b, n))]
     assert not differ, f"properties differ after a JSON round trip: {differ}"
-    assert list(adopted.values['bands']) == [4] and isinstance(list(adopted.values['bands'])[0], int)
+    assert list(adopted.values['bands']) == ['4']
 
 
 def check_a_refused_reattach_closes_the_session_it_opened():
@@ -611,7 +620,7 @@ def check_a_refused_reattach_closes_the_session_it_opened():
         assert S.config is None, f"{label}: a refusal left a configuration behind"
 
     # And the happy path does not close what it is about to use, and the
-    # adopted configuration is in the shape load() gives (int band keys).
+    # adopted configuration is in the shape load() gives (text band keys).
     travelled = cryodaq.Resolved.from_dict(json.loads(json.dumps(good.to_dict(), sort_keys=True)))
     S = SmurfControl.__new__(SmurfControl)
     S._session = _Session(travelled)
@@ -619,13 +628,253 @@ def check_a_refused_reattach_closes_the_session_it_opened():
     SmurfConfigPropertiesMixin.__init__(S)
     S._reattach()
     assert S._session.closed == 0 and S.config is not None, 'a successful reattach closed its session'
-    assert list(S.config.values['bands']) == [4] and S.status_dir == good.values['paths']['status']
+    assert list(S.config.values['bands']) == ['4'] and S.status_dir == good.values['paths']['status']
+
+
+def check_the_application_setup_runs_the_readout_s_then_its_own_then_records():
+    # pysmurf.setup is the readout's setup without its record, then the
+    # tracking modality's configuration (the loop's registers and the flux
+    # ramp), then the detector biases zeroed, then the amplifier gates biased
+    # through the cryostat card where the platform map has its mailbox, then
+    # the record, which carries the server's pysmurf version and the
+    # configuration file; a part that fails leaves no record -- except the
+    # card not answering, which is logged and skipped (a bench without a
+    # card). The parts are stood in; their own checks are in
+    # check_client_setup.py and below.
+    import logging
+    import pysmurf
+    from pysmurf import _setup as app_setup
+
+    order = []
+
+    class Sess:
+        log = logging.getLogger('check')
+        pmap = {'rtm.cryocard.write'}
+
+        def get(self, name):
+            assert name == 'application.version', name
+            return 'v-server'
+
+        def record_config(self, resolved, *, extra=None):
+            order.append(('record', resolved, extra))
+            return '/r'
+    seen = {}
+
+    def readout(sess, resolved, **kw):
+        seen.update(kw, resolved=resolved)
+        order.append('readout')
+        return resolved
+    saved = (app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off,
+             app_setup.amplifiers.gate_defaults)
+    app_setup.cryodaq.setup = readout
+    app_setup.cryodaq.tracking.apply_config = lambda sess, resolved: order.append(('tracking', resolved))
+    app_setup.bias.detectors_off = lambda sess, resolved: order.append(('biases', resolved))
+    app_setup.amplifiers.gate_defaults = lambda sess, resolved, card=None: order.append(('amplifiers', resolved))
+    try:
+        out = pysmurf.setup(Sess(), 'resolved', force=True, payload_size=1024, config_file='site.yaml')
+        assert out == 'resolved' and seen['resolved'] == 'resolved'
+        record = ('record', 'resolved', {'pysmurf_version': 'v-server', 'config_file': 'site.yaml'})
+        assert order == ['readout', ('tracking', 'resolved'), ('biases', 'resolved'), ('amplifiers', 'resolved'),
+                         record], order
+        assert seen['record'] is False, 'the readout\'s setup must not record; the application does once its own parts have run'
+        assert (seen['force'], seen['payload_size']) == (True, 1024)
+        assert 'bands' not in seen, 'the configuration is the one input; nothing is written in place of its values'
+        assert seen['timeout'] == app_setup.cryodaq.CONFIGURE_TIMEOUT_S
+        # No card on the platform: the gates are not reached for.
+        class NoCard(Sess):
+            pmap = set()
+        del order[:]
+        pysmurf.setup(NoCard(), 'resolved', config_file='site.yaml')
+        assert order == ['readout', ('tracking', 'resolved'), ('biases', 'resolved'), record], order
+        # A card that does not answer is logged, and the setup records.
+
+        def silent(sess, resolved, card=None):
+            order.append('asked the card')
+            raise RuntimeError('no reply')
+        app_setup.amplifiers.gate_defaults = silent
+        del order[:]
+        pysmurf.setup(Sess(), 'resolved', config_file='site.yaml')
+        assert order == ['readout', ('tracking', 'resolved'), ('biases', 'resolved'), 'asked the card', record], order
+
+        class Boom(Exception):
+            pass
+
+        def boom(sess, resolved):
+            raise Boom()
+        app_setup.bias.detectors_off = boom
+        del order[:]
+        try:
+            pysmurf.setup(Sess(), 'resolved')
+        except Boom:
+            pass
+        else:
+            raise AssertionError('the failure was swallowed')
+        assert order == ['readout', ('tracking', 'resolved')], f'a failed part left a record: {order}'
+    finally:
+        (app_setup.cryodaq.setup, app_setup.cryodaq.tracking.apply_config, app_setup.bias.detectors_off,
+         app_setup.amplifiers.gate_defaults) = saved
+
+
+def check_the_amplifier_gates_are_biased_from_the_card_s_revision():
+    # pysmurf.amplifiers biases the gates through the cryostat card: the
+    # card's firmware major says which amplifiers there are (1 or 10: a C02
+    # with 50k and hemt; 4: a C04 with four), each gate voltage is converted
+    # with the amplifier's own factor (truncated to an integer, as the legacy
+    # client's write cast it), clamped to the 20-bit DAC, and written
+    # to the card's HEMT gate DAC or the RTM slow DAC the configuration
+    # names (1-indexed in the configuration, 0-indexed in the register). An
+    # amplifier the card does not have, or a voltage outside a C04
+    # amplifier's configured range without override, is refused before any
+    # write; a card that does not answer raises what the protocol raises.
+    import logging
+    from pysmurf import amplifiers
+
+    cfg = load_mapping(minimal())
+    amp = cfg.values['amplifier']
+
+    class Card:
+        def __init__(self, major, temperature=21.5):
+            self.major, self.temperature = major, temperature
+
+        def get_fw_version(self):
+            return (self.major, 0, 0)
+
+        def read_temperature(self):
+            if self.temperature is None:
+                raise RuntimeError('CryoCard.do_read reached max retries on address 5.')
+            return self.temperature
+
+    class Sess:
+        log = logging.getLogger('check')
+        pmap = set()
+
+        def __init__(self):
+            self.writes = []
+
+        def set(self, name, value, *, index=-1):
+            self.writes.append((name, value, index))
+
+        def node(self, name):
+            raise AssertionError(f'the card given was not used; {name} resolved')
+
+    def units(volts, bit_to_volt):
+        return int(volts / bit_to_volt)          # truncated toward zero, as the legacy cast did
+
+    # The question setup asks first: does the platform have the card's mailbox at all?
+    class Mapped(Sess):
+        pmap = {'rtm.cryocard.write'}
+    assert amplifiers.cryocard_present(Mapped()) and not amplifiers.cryocard_present(Sess())
+
+    enable = ('rtm.amp_gate_dac.enable_array', 0x2, -1)
+    # A C02: the 50k gate on the slow DAC the configuration names, the HEMT gate on the card's DAC.
+    sess = Sess()
+    assert amplifiers.gate_defaults(sess, cfg, card=Card(1)) == {'50k': amp['LNA_Vg'], 'hemt': amp['hemt_Vg']}
+    assert sess.writes == [enable, ('rtm.slow_dac.data_array', units(amp['LNA_Vg'], amp['bit_to_V_50k']),
+                                    amp['dac_num_50k'] - 1),
+                           ('rtm.amp_gate_dac.data_array', units(amp['hemt_Vg'], amp['bit_to_V_hemt']), -1)], sess.writes
+    assert amplifiers.gate_defaults(Sess(), cfg, card=Card(10)) == {'50k': amp['LNA_Vg'], 'hemt': amp['hemt_Vg']}, \
+        'firmware major 10 is a C02 too'
+    # A C04: each of the four gates from its own default; hemt1 is the card's gate DAC.
+    sess = Sess()
+    wanted = amplifiers.gate_defaults(sess, cfg, card=Card(4))
+    assert list(wanted) == ['50k1', '50k2', 'hemt1', 'hemt2']
+    assert wanted == {a: amp[a]['gate_volt_default'] for a in wanted}
+    expected = [enable]
+    for a in ('50k1', '50k2'):
+        expected.append(('rtm.slow_dac.data_array', units(amp[a]['gate_volt_default'], amp[a]['gate_bit_to_volt']),
+                         amp[a]['gate_dac_num'] - 1))
+    expected.append(('rtm.amp_gate_dac.data_array', units(amp['hemt1']['gate_volt_default'],
+                                                          amp['hemt1']['gate_bit_to_volt']), -1))
+    expected.append(('rtm.slow_dac.data_array', units(amp['hemt2']['gate_volt_default'],
+                                                      amp['hemt2']['gate_bit_to_volt']), amp['hemt2']['gate_dac_num'] - 1))
+    assert sess.writes == expected, sess.writes
+    # A revision this does not know: the DAC is enabled and no gate biased.
+    sess = Sess()
+    assert amplifiers.gate_defaults(sess, cfg, card=Card(0)) == {} and sess.writes == [enable]
+    # A card that does not answer: the protocol's error, nothing written.
+    sess = Sess()
+    try:
+        amplifiers.gate_defaults(sess, cfg, card=Card(1, temperature=None))
+    except RuntimeError as e:
+        assert 'max retries' in str(e)
+    else:
+        raise AssertionError('a card that did not answer was not reported')
+    assert sess.writes == []
+    # One gate: the card's revision judges the name, the configuration the
+    # range and the DAC number, before any write.
+    sess = Sess()
+    hemt_units = units(-0.5, amp['bit_to_V_hemt'])
+    assert amplifiers.set_gate_voltage(sess, cfg, 'hemt', -0.5, card=Card(1)) == hemt_units
+    assert sess.writes == [('rtm.amp_gate_dac.data_array', hemt_units, -1)]
+    bad_dac = load_mapping(minimal())
+    bad_dac.values['amplifier']['50k1']['gate_dac_num'] = 0
+    for config, card, name, volts, said in ((cfg, Card(4), 'hemt', -0.5, "not one the connected cryostat card has"),
+                                            (cfg, Card(1), 'hemt1', 0.2, "not one the connected cryostat card has"),
+                                            (cfg, Card(4), '50k1', -0.5, "outside its configured gate range"),
+                                            (cfg, Card(4), 'hemt1', -0.1, "outside its configured gate range"),
+                                            (bad_dac, Card(4), '50k1', 0.2, "not one of 1..32")):
+        sess = Sess()
+        try:
+            amplifiers.set_gate_voltage(sess, config, name, volts, card=card)
+        except ValueError as e:
+            assert said in str(e), e
+        else:
+            raise AssertionError(f'{name} at {volts} V was written')
+        assert sess.writes == [], f'{name}: refused after writing {sess.writes}'
+    sess = Sess()
+    assert amplifiers.set_gate_voltage(sess, cfg, 'hemt1', -0.1, override=True, card=Card(4)) == \
+        units(-0.1, amp['hemt1']['gate_bit_to_volt']), 'the card\'s own gate DAC is range-checked like the slow DACs'
+    sess = Sess()
+    amplifiers.set_gate_voltage(sess, cfg, '50k1', -0.5, override=True, card=Card(4))
+    assert sess.writes == [('rtm.slow_dac.data_array', units(-0.5, amp['50k1']['gate_bit_to_volt']),
+                            amp['50k1']['gate_dac_num'] - 1)], sess.writes
+    # The DAC's range: a voltage past it is clamped, with a word in the log.
+    sess = Sess()
+    assert amplifiers.set_gate_voltage(sess, cfg, 'hemt', -20.0, card=Card(1)) == -2 ** 19
+    assert amplifiers.set_gate_voltage(sess, cfg, '50k', 20.0, card=Card(1)) == 2 ** 19 - 1
+
+
+def check_the_cryostat_card_writes_its_command_word_as_a_python_int():
+    # The card's mailbox is written directly, not through Session.set, so
+    # nothing coerces the command word on the way: it must be a Python int,
+    # the one scalar kind rogue takes on a register write besides np.uint32
+    # (measured on 6.15: np.int64 and a 0-d ndarray are refused). The relay
+    # callers (set_tes_bias_high_current, set_mode_dc, ...) build their word
+    # with np.copy, which is exactly that kind.
+    import numpy as np
+    from pysmurf.cryocard import CryoCard, cmd_make
+
+    class Node:
+        def __init__(self):
+            self.written = []
+
+        def set(self, value):
+            assert type(value) is int, f'rogue would refuse a {type(value).__name__} on the mailbox'
+            self.written.append(value)
+
+        def get(self):
+            return 0
+    write = Node()
+    card = CryoCard(Node(), write)
+    card.do_write(0x2, np.copy(0x3) | (1 << 4))
+    card.do_write(0x2, np.uint32(0x13))
+    card.do_write(0x2, 0x13)
+    assert write.written == [cmd_make(0, 0x2, 0x13)] * 3, write.written
+    assert type(cmd_make(0, 0x2, np.copy(0x13))) is not int, 'the case no longer exercises a numpy word'
 
 
 def check_setup_resumes_hardware_logging_whatever_happens():
-    # setup() pauses the hardware-logging thread for the duration. Anything
-    # raising in between -- including the record written at the end -- must
-    # still resume it, or a failed setup leaves the hardware unlogged for good.
+    # SmurfControl.setup() is the shim over pysmurf.setup: it hands over its
+    # configuration and its configuration file -- not its live per-band tables
+    # or the flux ramp amplitude the old setup() wrote from the instance; the
+    # configuration is written, and a measured value travels in the record --
+    # turns a SetupError into False and anything recorded into True, and
+    # pauses the hardware-logging thread for the duration (the cryostat
+    # card's defaults are pysmurf.setup's own part now). Anything raising in between
+    # -- including the record written at the end -- must still resume it, or a
+    # failed setup leaves the hardware unlogged for good. pysmurf.setup is
+    # stood in here.
+    from pysmurf.client.base import smurf_control
     from pysmurf.client.base.smurf_control import SmurfControl
 
     class Boom(Exception):
@@ -637,84 +886,121 @@ def check_setup_resumes_hardware_logging_whatever_happens():
     S._hardware_logging_thread = object()
     S.pause_hardware_logging = lambda: calls.append('pause')
     S.resume_hardware_logging = lambda: calls.append('resume')
-    S._session = type('_S', (), {'clear_config': lambda self: calls.append('clear'),
-                                 'resolved_config': lambda self: None})()
+    S._session = object()
+    S.config = object()
+    S._cfg_file = 'site.yaml'
+    S._fraction_full_scale = 0.37
 
-    def body(write_log, payload_size, force_configure, **kw):
-        calls.append('body')
+    def body(sess, resolved, **kw):
+        assert not {'fraction_full_scale', 'bands'} & set(kw), \
+            'a live value is not an input to setup; the record carries a measured one'
+        assert not {'detectors_off', 'cryocard_defaults'} & set(kw), 'the application\'s parts are its own, not arguments'
+        calls.append(('body', kw['force'], kw['payload_size'], kw['config_file']))
         raise Boom()
-    S._setup_hardware = body
+    saved = smurf_control.pysmurf.setup
+    smurf_control.pysmurf.setup = body
     try:
-        S.setup()
-    except Boom:
-        pass
-    else:
-        raise AssertionError('the failure was swallowed')
-    assert calls == ['clear', 'pause', 'body', 'resume'], calls
-    # And a body that returns hands its verdict through, still resuming.
-    del calls[:]
-    S._setup_hardware = lambda write_log, payload_size, force_configure, **kw: False
-    assert S.setup() is False
-    assert calls == ['clear', 'pause', 'resume'], calls
+        try:
+            S.setup(payload_size=1024, force_configure=True)
+        except Boom:
+            pass
+        else:
+            raise AssertionError('the failure was swallowed')
+        assert calls == ['pause', ('body', True, 1024, 'site.yaml'), 'resume'], \
+            f'a failed setup must still resume hardware logging: {calls}'
+        # A refusal from cryodaq is the legacy False, logged, still resuming.
+        del calls[:]
+
+        def refuse(sess, resolved, **kw):
+            raise smurf_control.cryodaq.SetupError('stood-in refusal')
+        smurf_control.pysmurf.setup = refuse
+        assert S.setup() is False
+        assert calls == ['pause', 'resume'], calls
+        # And a setup that ran is True, nothing of the shim's own after it.
+        del calls[:]
+        smurf_control.pysmurf.setup = lambda sess, resolved, **kw: resolved
+        assert S.setup() is True
+        assert calls == ['pause', 'resume'], calls
+    finally:
+        smurf_control.pysmurf.setup = saved
 
 
-def check_setup_is_gated_on_its_own_record_not_the_servers_flag():
-    # A server started with --configure runs its own procedure and raises
-    # SystemConfigured before any client connects; the client's half of the
-    # configuration has still not been applied. setup() therefore asks for the
-    # record setup() itself writes, and proceeds when there is none -- whatever
-    # the flag says. A record present means a setup() already ran: refused
-    # unless forced.
+def check_an_offline_client_s_forwarders_reach_no_toolkit():
+    # The toolkit knows no offline mode: a function over a session needs one.
+    # The legacy client's offline mode is the shim's alone, so every method
+    # that forwards to the toolkit does nothing offline -- as the register
+    # accessors always did -- and reaches the toolkit once when online. The
+    # set of forwarders is measured from the shim's source -- every method
+    # that hands the session to a function -- so a new one arrives here or
+    # fails this check. Two hand it over outside offline use: setup(), and
+    # the server-side configuration that is a step of it.
+    import cryodaq
+    import pysmurf.amplifiers
+    import pysmurf.bias
     from pysmurf.client.base.smurf_control import SmurfControl
 
-    def control(record):
+    forwarders = set()
+    for path in sorted((REPO / 'python' / 'pysmurf' / 'client').rglob('*.py')):
+        enclosing = None
+        for line in path.read_text().splitlines():
+            m = re.match(r'\s+def (\w+)\(', line)
+            if m:
+                enclosing = m.group(1)
+            if re.search(r'(?<![\w.])self\._session\s*[,)]', line):
+                forwarders.add(enclosing)
+    online_only = {'setup', 'set_defaults_pv'}
+    covered = {'set_tes_bias_off', 'flux_ramp_setup', 'set_timing_mode', 'get_timing_mode',
+               'set_amp_defaults', 'set_amp_gate_voltage'}
+    assert forwarders == covered | online_only, \
+        f'forwarders this check does not know: {sorted(forwarders ^ (covered | online_only))}'
+
+    reached = []
+    stand_ins = {
+        (cryodaq.tracking, 'set_flux_ramp'): lambda sess, *a, **k: reached.append(('set_flux_ramp', sess)),
+        (cryodaq.tracking, 'set_trigger_source'): lambda sess: reached.append(('set_trigger_source', sess)) or 1,
+        (cryodaq.tracking, 'trigger_source'): lambda sess: reached.append(('trigger_source', sess)) or 1,
+        (cryodaq.timing, 'mode'): lambda sess: reached.append(('mode', sess)) or 'fiber',
+        (cryodaq.timing, 'select'): lambda sess, mode: reached.append(('select', sess)),
+        (pysmurf.bias, 'detectors_off'): lambda sess, resolved: reached.append(('detectors_off', sess)),
+        (pysmurf.amplifiers, 'gate_defaults'): lambda sess, resolved, card=None: reached.append(('gate_defaults', sess)),
+        (pysmurf.amplifiers, 'set_gate_voltage'):
+            lambda sess, resolved, amp, volts, override=False, card=None: reached.append(('set_gate_voltage', sess)),
+    }
+    saved = {k: getattr(*k) for k in stand_ins}
+
+    def client(offline):
         S = SmurfControl.__new__(SmurfControl)
         S.log = lambda *a, **k: None
-        S._hardware_logging_thread = None
-        S.get_system_configured = lambda: True            # the server's own procedure ran
-        S._session = type('_S', (), {'clear_config': lambda self: None,
-                                     'resolved_config': lambda self, record=record: record})()
-        S._setup_hardware = lambda write_log, payload_size, force_configure, **kw: ("ran", force_configure)
+        S.offline = offline
+        S._session = None if offline else object()
+        S.config = None if offline else object()
+        S._value = lambda section, key: 20          # num_flux_ramp_counter_bits
+        S.pub = types.SimpleNamespace(_action=None, _action_ts=None)
+        S.C = object()                              # the cryostat card the client holds
         return S
 
-    assert control(None).setup() == ('ran', False), 'a server configured only by its own procedure must be set up'
-    assert control(object()).setup() is False, 'a second setup() on a set-up server must be refused'
-    assert control(object()).setup(force_configure=True) == ('ran', True), 'unless forced -- and the body is told so'
+    def run(S):
+        S.set_tes_bias_off(execute=False, do_enable=True)
+        S.set_amp_defaults()
+        S.set_amp_gate_voltage('hemt', -0.5, override=True, write_log=False)
+        S.flux_ramp_setup(4, 0.5)
+        S.set_timing_mode('fiber')
+        return S.get_timing_mode()
 
-    # Forced, the record is not read at all: a record the server holds but
-    # that cannot be decoded is replaced by the forced setup(), not a wall
-    # before it.
-    def broken():
-        raise ValueError('malformed record')
-    S = control(None)
-    S._session.resolved_config = lambda: broken()
-    assert S.setup(force_configure=True) == ('ran', True), 'a forced setup() must not read the record it replaces'
-
-    # The server's half: its register layers are the server's, not the
-    # client's. A server that reports its procedure has run is not made to
-    # load them again unless forced; one that has not is.
-    def server(configured):
-        S = SmurfControl.__new__(SmurfControl)
-        S.log = lambda *a, **k: None
-        S.get_system_configured = lambda: configured
-        S._session = type('_S', (), {'get': lambda self, path: 'stood-in'})()
-        calls = []
-        S.set_defaults_pv = lambda write_log: calls.append('defaults') or True
-        return S, calls
-
-    S, calls = server(True)
-    assert S._configure_server(write_log=False, force_configure=False) is True and calls == [], \
-        'a configured server must not be made to load its layers again'
-    S, calls = server(True)
-    assert S._configure_server(write_log=False, force_configure=True) is True and calls == ['defaults'], \
-        'unless forced'
-    S, calls = server(False)
-    assert S._configure_server(write_log=False, force_configure=False) is True and calls == ['defaults'], \
-        'an unconfigured server runs its procedure'
-    S, calls = server(False)
-    S.set_defaults_pv = lambda write_log: False
-    assert S._configure_server(write_log=False, force_configure=False) is False, \
-        'and its failure is the verdict'
+    for (mod, name), fn in stand_ins.items():
+        setattr(mod, name, fn)
+    try:
+        assert run(client(True)) is None
+        assert reached == [], f'an offline client reached the toolkit: {reached}'
+        S = client(False)
+        assert run(S) == 'fiber'
+        assert [name for name, _ in reached] == ['detectors_off', 'gate_defaults', 'set_gate_voltage', 'trigger_source',
+                                                 'set_flux_ramp', 'select', 'set_trigger_source', 'mode',
+                                                 'trigger_source'], reached
+        assert all(sess is S._session for _, sess in reached), 'a forwarder passed something other than the session'
+    finally:
+        for (mod, name), fn in saved.items():
+            setattr(mod, name, fn)
 
 
 def check_a_write_into_a_per_band_property_persists():
@@ -746,59 +1032,11 @@ def check_a_write_into_a_per_band_property_persists():
     holder.lms_freq_hz[4] = 12345.0
     assert holder.lms_freq_hz[4] == 12345.0
     assert holder._amplitude_scale is holder.amplitude_scale, 'the private field is the same dict'
-
-
-def check_setup_writes_the_live_delay_a_caller_set():
-    # The old setup() read the delay from the mutable properties, as it reads
-    # every other per-band value; `S.band_delay_us[0] = 8.8` before setup()
-    # wrote 8.8. The table setup() reads is the one the property hands out, so
-    # a value changed on the instance is what reaches the firmware; the three
-    # register views are gone with the key that fed them.
-    from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
-    holder = SmurfConfigPropertiesMixin()
-    holder.copy_config_to_properties(load_mapping(minimal()))
-    assert holder.band_delay_us[4] == 2.4
-    holder.band_delay_us[4] = 8.8
-    assert holder._per_band_tables['band_delay_us'][4] == 8.8, 'the live edit was not kept'
+    # The delay is one such table (a write persists on the instance; setup()
+    # writes the configuration, not the instance); the three register views
+    # are gone with the key that fed them.
     for gone in ('ref_phase_delay', 'ref_phase_delay_fine', 'lms_delay'):
         assert not hasattr(holder, gone), f"{gone} is still a configuration property"
-
-
-def check_setup_writes_an_iq_swap_only_when_the_configuration_names_one():
-    # The I/Q swaps are the carrier's: the firmware's defaults set them and
-    # band_default does not, so a band that leaves them unnamed keeps what the
-    # server loaded, and setup() writes one only where a site names it. The
-    # body is stopped at the first write after the swaps; one band suffices.
-    from pysmurf.client.base.smurf_config_properties import SmurfConfigPropertiesMixin
-    from pysmurf.client.base.smurf_control import SmurfControl
-
-    class Stop(Exception):
-        pass
-
-    def drive(mapping):
-        S = SmurfControl.__new__(SmurfControl)
-        SmurfConfigPropertiesMixin.__init__(S)
-        S.copy_config_to_properties(load_mapping(mapping))
-        S._bands = list(S.config.values['bands'])
-        S.log = lambda *a, **k: None
-        S._configure_server = lambda write_log, force_configure: True
-        written = []
-        S.set_iq_swap_in = lambda band, val, **kw: written.append(('in', band, val))
-        S.set_iq_swap_out = lambda band, val, **kw: written.append(('out', band, val))
-
-        def stop(*a, **kw):
-            raise Stop()
-        S.set_band_delay_us = stop
-        try:
-            S._setup_hardware(write_log=False, payload_size=None, force_configure=False)
-        except Stop:
-            return written
-        raise AssertionError('the body did not reach the delay write')
-
-    assert drive(minimal()) == [], 'a band that names no swap had one written'
-    named = minimal()
-    named['bands'][4]['iq_swap_out'] = 1
-    assert drive(named) == [('out', 4, 1)], 'the named swap was not written, or the unnamed one was'
 
 
 def check_the_converter_drops_only_what_nothing_read():

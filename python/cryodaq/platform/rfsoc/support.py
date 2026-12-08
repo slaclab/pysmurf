@@ -8,8 +8,8 @@
 # Description:
 #    What this platform contributes to the server's rogue tree: the firmware's
 #    top level built for the transport in hand, and the configuration procedure
-#    -- the register layers alone, there being no converter cards to reset or
-#    serial links to check. The register map beside this module is data a client
+#    -- the register layers and the flux ramp's trigger, there being no
+#    converter cards to reset, serial links to check or RTM to reset. The register map beside this module is data a client
 #    reads without rogue; this is the server's half of the platform.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
@@ -23,19 +23,20 @@
 from typing import Any, Callable, Sequence, Tuple
 
 from cryodaq._errors import ConnectError
-from cryodaq.platform import rfsoc
+from cryodaq.platform import _umux_support, rfsoc
 from cryodaq.server._setup import PlatformSupport, Setup, load_layers
 
 __all__ = ['RfsocSupport', 'RfsocSetup']
 
 
 class RfsocSetup(Setup):
-    """The RFSoC's procedure: no converter cards, so the layers alone."""
+    """The RFSoC's procedure: no converter cards, so the layers, then the flux ramp's trigger routed."""
 
     def steps(self) -> Sequence[Tuple[str, Callable[[], None]]]:
         root = self.root
         return (('read all', root.ReadAll),
-                ('load layers', lambda: load_layers(root, self.layers)))
+                ('load layers', lambda: load_layers(root, self.layers)),
+                ('route triggers', lambda: _umux_support.route_triggers(root, rfsoc.CARRIER)))
 
 
 class RfsocSupport(PlatformSupport):

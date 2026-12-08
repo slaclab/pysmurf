@@ -18,7 +18,7 @@ import logging
 
 import cryodaq
 import pysmurf
-from pysmurf.client.command.cryo_card import CryoCard
+from pysmurf.cryocard import CryoCard
 from pysmurf.client.util.pub import Publisher
 from .logger import SmurfLogger, SmurfLogHandler
 
@@ -130,6 +130,16 @@ class SmurfBase:
                 raise cryodaq.ConnectError(
                     f"the server at {server_addr}:{server_port} {what}; SmurfControl needs "
                     f"a server started by pysmurf.core.server")
+            # Server and client are one release: the server's procedure is
+            # part of setup(), so a server from another release may set up
+            # differently from what this client documents. Said, not refused: a
+            # client run from another checkout than the server's is a working
+            # arrangement that must stay usable.
+            served_version = self._session.description.get('application_version')
+            if served_version is not None and served_version != pysmurf.__version__:
+                self.log(f"The server at {server_addr}:{server_port} runs pysmurf {served_version}; "
+                         f"this client is {pysmurf.__version__}. Server and client are one release: "
+                         f"setup() may not do what this client's documents.", self.LOG_USER)
             if atca_monitor:
                 # The shelf manager's monitor is a second rogue server with its
                 # own tree, outside the platform map; it is reached directly.

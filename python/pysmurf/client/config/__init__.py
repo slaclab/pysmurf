@@ -65,7 +65,7 @@ def load(path: Union[str, Path], *,
     -------
     cryodaq.Resolved
         Validated values with per-key provenance; ``values['bands']`` is keyed
-        by ``int`` and has ``band_default`` applied.
+        by band number as text (``'4'``) and has ``band_default`` applied.
 
     Raises
     ------
@@ -149,9 +149,11 @@ def adopt(resolved: _config.Resolved) -> _config.Resolved:
         If re-validation changed the hash: the record would not be the one
         that was written.
 
-    A record travels as JSON, which has no integer keys: the bands come back as
-    ``{'4': ...}`` where ``load`` gave ``{4: ...}``, and so do the wiring tables.
-    Re-validating restores the types the schema declares. The hash is of the
+    A record travels as JSON, which has no integer keys and sorts them as
+    text: the core gives digit keys back as ``int``, but the wiring tables come
+    back in text order (``0, 10, 11, 2``) and a value's type is only what
+    JSON has. Re-validating restores the types and the order the schema
+    declares. The hash is of the
     canonical form and does not change; that is asserted, since a record whose
     hash moved on re-validation would not be the record that was published.
     """

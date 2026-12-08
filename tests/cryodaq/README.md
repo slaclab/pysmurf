@@ -240,7 +240,7 @@ themselves, on PATH, for the entry-point check in `validate_client_emulated.py`)
 carrier whose controller answers everything, and a bench board with no controller. It imports the
 server package, so it runs where the server's dependencies are (CI's server job).
 
-What it guards, in nine checks: the **parsing** of each tool's output (the crate id's byte order,
+What it guards: the **parsing** of each tool's output (the crate id's byte order,
 the reversed git hash, FRU fields, absent against unknown); the **rules** that turn an inventory into
 a command line (address and lane from crate id and slot, the AMC platform's bays, defaults layer and
 power monitor from the FRU records, the one package archive or else the one checkout, a given
@@ -248,6 +248,21 @@ option and a user's layer kept); and **hardware safety** — nothing is loaded o
 asked for and possible, a board whose controller does not answer is refused by name without
 addresses and tolerated with them, and a reboot without a slot is refused. Answers the crate
 has not given — an empty bay, a firmware mismatch — are made up and say so.
+
+The launcher is one sequence of eight steps (the module header of `cryodaq/server/_launch.py` lists
+them), and the checks follow it: the platform comes from the carrier's record or, where there is
+none, from `--platform` — never from a file name — and the two disagreeing is a refusal; a start
+that could check an image on disk but names no platform is refused, not skipped. A carrier whose
+processor system boots the FPGA (the RFMC carrier, the ZCU208) has its boot image (`*.linux.tar.gz`)
+checked and loaded over SSH to that processor, with or without a crate. Those checks make up the
+board during a load — the version block read through its register bridge, `scp`, `ssh`, `ping` —
+since no load has been recorded, and guard the order that keeps a half-copied image from being
+booted: the five boot files are copied, checked on the card against what was sent, and only then
+rebooted into; the version is read back and a hash that still differs is a refusal; a boot image
+with no processor address, or no platform named, is refused rather than skipped, and one whose
+transport lacks the FPGA's address is refused before anything is written; `-D` neither reads nor
+writes. The processor system's own rules — what a release archive must hold, a copy that did not
+arrive whole — are its module's, exercised by every load on hardware, and not repeated here.
 
 What it does not do: compare the launcher with the bash script it replaced. That comparison was run
 once, while both existed, and is recorded in the stage report; a test whose expected side is a dead
@@ -267,6 +282,40 @@ mean the same to rogue — waits forever, a hazard its docstring is required to 
 caller that passes none has always blocked that way; and
 the handler that carries the session's `logging` records into `SmurfLogger` maps every level the right
 way round, the two numberings running in opposite directions.
+
+### check_client_setup.py
+
+This script checks the client's half of setting a system up, `cryodaq.setup` and the two modules it
+composes (`cryodaq.tracking.set_flux_ramp`, `cryodaq.timing.select`/`mode`), over a stand-in session: a
+dictionary of values with a real platform map that records every read and write by name. The checks:
+setup is gated on the record it writes, not the server's own configured flag (a server started with
+`--configure` has raised that before any client's half was applied), and refuses a second run unless
+forced, without reading the record it replaces; the server is waited for before its verdict is read,
+not made to load its layers again when it reports itself configured unless forced, and a procedure it
+fails -- or a timeout waiting on it -- ends the setup with no record; a per-band value is written only
+where the configuration names one (the I/Q swaps are the firmware's), the feedback limit in the
+register's units (225 kHz is `0x1800` on 512 subbands of 2.4 MHz), and a value a caller supplies in
+place of the configuration's is what is written while the record stays the configuration's, and a
+resolution read back from a record (JSON, which has no integer keys) sets up exactly as the file's did;
+hardware the platform map does not declare is not written (the RFSoC has no attenuators); the flux
+ramp takes the values the module's formulas give, `RampMaxCnt` 76799 for 4 kHz among them, selects a
+timing rate only when the timing system triggers the ramp, and refuses an unreachable amplitude with
+the ramp off;
+a timing mode selected is the mode read back on both the AMC carrier (clock chips written) and the
+RFSoC (none), slot 2 cannot take backplane timing, and an unknown mode is refused; the application's
+steps run after every readout write and before the record, and one that raises leaves no record.
+
+### check_session_writes.py
+
+This script checks the one rule a write through the session keeps: a value the register can hold is
+written whatever Python or NumPy type it arrives in, and one it cannot hold exactly is refused rather
+than rounded or wrapped (an integer past 53 bits to a float register included). rogue writes a register only from its own Python type (an integer register
+refuses a float, even a whole one, and a NumPy integer; an array register an array of another dtype; a
+list-valued server variable an array), and the session converts from the register's declared type --
+the one thing a client can see of a register over the link. The conversion rules run without NumPy or
+rogue (CI's client job); with NumPy the array rules run too; with rogue the converted values are
+written to real registers of each shape over a VirtualClient and read back, and the raw values rogue
+refuses are shown to be refused, so that the conversion is seen to be needed (CI's server job).
 
 ### check_config_resolves.py
 

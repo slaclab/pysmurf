@@ -24,6 +24,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import signal
 
+import cryodaq
+import pysmurf.bias
 from pysmurf.client.base import SmurfBase
 from pysmurf.client.util.SmurfFileReader import SmurfStreamReader
 from pysmurf.client.util.pub import set_action
@@ -2911,18 +2913,27 @@ class SmurfUtilMixin(SmurfBase):
     def set_tes_bias_off(self, **kwargs):
         r"""Sets all TES bias groups to zero volts.
 
+        Forwards to :func:`pysmurf.bias.detectors_off` with this client's
+        configuration. Offline there is nothing to write to, and nothing is
+        written.
+
         Args
         ----
         \**kwargs
-            Arbitrary keyword arguments.  Passed directly to
-            :func:`set_tes_bias_bipolar_array`.
+            Kept for callers that pass them; nothing reads them. In
+            particular ``do_enable`` no longer enables the DACs on the way
+            (:func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_rtm_slow_dac_enable_array`
+            does that) and ``execute`` no longer withholds the write.
 
         See Also
         --------
         :func:`set_tes_bias_bipolar_array` : Set individual group voltages.
         :func:`all_off` : Turn off biases, tones, and flux ramp.
         """
-        self.set_tes_bias_bipolar_array(np.zeros(self._n_bias_groups), **kwargs)
+        if self.offline:
+            self.log('OFFLINE: not turning off the TES biases', self.LOG_INFO)
+            return
+        pysmurf.bias.detectors_off(self._session, self.config)
 
     def get_tes_bias_bipolar(self, bias_group, return_raw=False, **kwargs):
         """
@@ -4887,29 +4898,14 @@ class SmurfUtilMixin(SmurfBase):
         r"""Determines timing mode configuration.
 
         Returns the current timing mode configuration, or None if the
-        system is not in one of these three known configurations:
-
-        * "ext_ref" : locked to an external reference, or free running
-          if an external reference is absent.
-        * "backplane" : locked to external timing signals distributed
-          over the crate backplane by a carrier in slot 2 of this
-          carrier's crate receiving timing on its RTM's timing input.
-          Only carriers in slot 2 of typical crates can distribute
-          timing to other carriers through the crate backplane, so
-          carriers configured in "backplane" timing mode must be in
-          slots 3 or higher.
-        * "fiber" : locked to external timing input from the carrier's
-          RTM timing input and if the carrier is in slot 2 of a crate
-          with a dual-start backplane, distributing the timing signals
-          to all other carriers in the crate's backplane.
-
-        The timing mode configuration is determined by polling the
-        configuration of the timing crossbar, LMKs,
-        triggers, and RTM.
-
-        For systems configured in "fiber" or "backplane" modes, a
-        warning is printed if no external timing data is being
-        received.
+        system is not in one of the three known configurations
+        ``ext_ref``, ``backplane`` or ``fiber``; see
+        :func:`cryodaq.timing.mode`, which this forwards to. The flux
+        ramp's trigger source is no part of the answer -- the timing mode
+        is the carrier's, the ramp's source the tracking modality's
+        (:func:`cryodaq.tracking.trigger_source`) -- but an error is
+        logged when the ramp is not triggered as the mode calls for.
+        Offline there is nothing to read, and None is returned.
 
         Returns
         -------
@@ -4921,107 +4917,26 @@ class SmurfUtilMixin(SmurfBase):
         See Also
         --------
         :func:`set_timing_mode` : Can be used to set the timing mode.
-        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.get_timing_link_up` : Is external timing data being received?
         """
-        ## Poll all registers needed to determine which timing mode we're in.
-        mode=None
-
-        # Crossbar
-        cbar = [self.get_crossbar_output_config(i) for i in range(4)]
-
-        # RTM
-        rsm = self.get_ramp_start_mode()
-
-        # Timing triggers (only used with external timing system)
-        ecre = self.get_evr_channel_reg_enable(0)
-        etdt = self.get_evr_trigger_dest_type(0, as_string=True)
-        te = self.get_trigger_enable(0)
-
-        # LMKs: the AMC's clock chips, where the platform has them. On a
-        # carrier whose converters are clocked from the board itself, the
-        # timing mode is the crossbar's and the triggers' alone.
-        lmk_bays = self.bays if self.platform_has('bay[*].clock_input.enable') else []
-        lmks={}
-        for bay in lmk_bays:
-            lmks[bay]={}
-            for reg in [0x146,0x147]:
-                lmks[bay][reg]=self.get_lmk_reg(bay,reg)
-
-        ## Check polled register values against known timing
-        ## configurations
-
-        # External reference timing mode configuration
-        if ( cbar == [0x0, 0x0, 0x1, 0x1] and
-             rsm == 0 and
-             (len(lmk_bays) == 0 or
-              (all([lmks[bay][0x146]==0x10 for bay in lmk_bays]) and
-               all([lmks[bay][0x147]==0x1a for bay in lmk_bays]))) ):
-            return 'ext_ref'
-
-        # Fiber or backplane timing mode configurations
-        if ( rsm == 1 and
-             ( ecre == 1 and etdt == "All" and te == 1 ) and
-             (len(lmk_bays) == 0 or
-              (all([lmks[bay][0x146]==0x8 for bay in lmk_bays]) and
-               all([lmks[bay][0x147]==0xa for bay in lmk_bays]))) ):
-
-            # Fiber timing mode configuration
-            if ( cbar == [0x0, 0x0, 0x0, 0x0] ):
-                mode = 'fiber'
-
-            # Backplane timing mode configuration
-            if ( cbar == [0x0, 0x2, 0x1, 0x1] ):
-                mode = 'backplane'
-
-            # Check if receiving timing.  Checks if FPGA recovered
-            # clock is receiving timing data.  Warn if we're
-            # configured for backplane or fiber timing but not
-            # receiving any external timing data.
-            status = self.get_timing_link_up()
-            if status != 1:
-                self.log(f'\033[91mConfigured for {mode} timing but not receiving external timing data.\033[0m',
-                         self.LOG_ERROR) # color red
-
-            return mode
-
-        # Timing configuration not recognized, return None
-        return None
+        if self.offline:
+            self.log('OFFLINE: not reading the timing mode', self.LOG_INFO)
+            return None
+        mode = cryodaq.timing.mode(self._session)
+        if mode is not None and \
+                cryodaq.tracking.trigger_source(self._session) != cryodaq.tracking.trigger_source_for(mode):
+            self.log(f'The flux ramp is not triggered as {mode} timing calls for; set_timing_mode sets both.',
+                     self.LOG_ERROR)
+        return mode
 
     def set_timing_mode(self, mode, write_log=False):
         r"""Sets timing mode.
 
-        Use this function to configure the system's timing mode.  The
-        currently supported configurations are:
-
-        * "ext_ref" : lock system to an external reference, or free
-          run if an external reference is absent.
-        * "backplane" : lock system to external timing signals
-          distributed over the crate backplane by a carrier receiving
-          timing on its RTM's timing input in slot 2 running in
-          "fiber" timing mode.  Only carriers in slots 3 or higher can
-          lock to backplane distributed timing.
-        * "fiber" : lock to external timing input from the carrier's
-          RTM timing input and if the carrier is in slot 2 of a crate
-          with a dual-start backplane, distribute the timing signals
-          to all other carriers in the crate's backplane.
-
-        The timing mode configuration adjusts the configuration of the
-        timing crossbar, LMKs, triggers, and RTM.
-
-        For systems configured in "fiber" or "backplane" modes, after
-        configuration a warning is printed if no external timing data
-        is being received after a one second wait after configuring
-        the timing crossbar.
-
-        Before changing the timing configuration, the current
-        configuration is polled via :func:`get_timing_mode` and if the
-        system is already in the requested mode, the function prints a
-        message and does nothing.
-
-        .. warning::
-           If "backplane" mode is requested for a slot 2 system,
-           `set_timing_mode` instead configures the system for "fiber"
-           timing.  This may or may not be what was desired.
+        Configures the system to take its timing from ``ext_ref``,
+        ``backplane`` or ``fiber``; see :func:`cryodaq.timing.select`,
+        which this forwards to, then triggers the flux ramp from the mode
+        selected (:func:`cryodaq.tracking.set_trigger_source`), as this
+        method always did. Offline there is nothing to write to, and
+        nothing is written.
 
         Args
         ----
@@ -5029,125 +4944,14 @@ class SmurfUtilMixin(SmurfBase):
             The timing mode to configure the system with.  Currently
             valid options are "ext_ref", "backplane", or "fiber".
         write_log : bool, optional, default False
-            Whether or not to print all EPICS calls, for logging or
-            debugging purposes.  Passed through all register set calls
-            to the underlying `epics.caput` calls.
-
+            Kept for callers that pass it; nothing reads it.
 
         See Also
         --------
-        :func:`get_timing_mode` : Can be used to set the timing mode.
-        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.get_timing_link_up` : Is external timing data being received?
+        :func:`get_timing_mode` : Can be used to read the timing mode.
         """
-        valid_timing_modes = ['ext_ref','backplane','fiber']
-        assert (mode in valid_timing_modes), f'\033[91mRequested timing mode={mode} unknown.\033[0m'
-
-        current_timing_mode = self.get_timing_mode()
-        if mode == current_timing_mode:
-            self.log(f'System already configured for {mode} timing, doing nothing.',self.LOG_USER)
+        if self.offline:
+            self.log(f'OFFLINE: not selecting the {mode} timing mode', self.LOG_INFO)
             return
-
-        self.log(f'System configured for {current_timing_mode} timing.  Reconfiguring slot {self.slot_number} for {mode} timing.',self.LOG_USER)
-
-        # The AMC's clock chips, where the platform has them (see get_timing_mode).
-        lmk_bays = self.bays if self.platform_has('bay[*].clock_input.enable') else []
-        # Make sure we can write to the LMK regs
-        for bay in lmk_bays:
-            self.set_lmk_enable(bay, 1, write_log=write_log)
-
-        if mode == 'backplane' and self.slot_number == 2:
-            # Complain if backplane timing mode is requested for a
-            # carrier in slot 2 and configure for ext_ref timing
-            # instead.  In backplane timing mode, the system must
-            # receive timing through the backplane from a system in
-            # slot 2 configured in fiber mode.
-            self.log('\033[91mSystem is in slot 2, which cannot be configured for backplane timing.  Will configure for fiber timing instead.\033[0m',
-                     self.LOG_ERROR) # color red
-            mode = 'fiber'
-
-        if mode == 'ext_ref':
-            # Configure crossbar for ext_ref timing
-            self.set_crossbar_output_config(0, 0x0, write_log=write_log)
-            self.set_crossbar_output_config(1, 0x0, write_log=write_log)
-            self.set_crossbar_output_config(2, 0x1, write_log=write_log)
-            self.set_crossbar_output_config(3, 0x1, write_log=write_log)
-
-            # Configure LMK
-            for bay in lmk_bays:
-                self.log(f'Select external reference for bay {bay}' +
-                         ' or free running if there is no reference.')
-                self.set_lmk_reg(bay, 0x146, 0x10, write_log=write_log)
-                self.set_lmk_reg(bay, 0x147, 0x1a, write_log=write_log)
-
-            # Select internal flux ramp trigger source
-            self.set_ramp_start_mode(0, write_log=write_log)
-
-        if mode in ['backplane','fiber']:
-
-            if mode == 'backplane':
-                # Configure crossbar for backplane timing
-                self.set_crossbar_output_config(0, 0x0, write_log=write_log)
-                # OutputConfig[1] = 0x2 configures the SMuRF carrier's
-                # FPGA to take the timing signals from the backplane
-                # (TO_FPGA = FROM_BACKPLANE)
-                self.set_crossbar_output_config(1, 0x2, write_log=write_log)
-                self.set_crossbar_output_config(2, 0x1, write_log=write_log)
-                self.set_crossbar_output_config(3, 0x1, write_log=write_log)
-
-            if mode == 'fiber':
-                # Configure crossbar for fiber timing
-                self.set_crossbar_output_config(0, 0x0, write_log=write_log)
-                self.set_crossbar_output_config(1, 0x0, write_log=write_log)
-                self.set_crossbar_output_config(2, 0x0, write_log=write_log)
-                self.set_crossbar_output_config(3, 0x0, write_log=write_log)
-
-            # Configure triggering
-            #
-            # From Matt Weaver : The triggering firmware is broken
-            # into two parts: (1) the event selection logic "Channel",
-            # and (2) the trigger pulse generation "Trigger".  The
-            # event selection logic consists of two parts: (1)
-            # choosing either a rate marker or sequence bit, and (2)
-            # optionally including (logical AND of) a selection on the
-            # presence of beam (irrelevant for you).  The DestType is
-            # this optional selection on presence of beam (to a
-            # destination), and you are selecting "All" which is
-            # better described as "DontCare". [The other options
-            # should be "Inclusive" and "Exclusive"] The trigger pulse
-            # generation has configuration of which "Channel" to
-            # listen to, the delay, width, and polarity of the trigger
-            # to generate.  The "Enable" registers just turn on each
-            # of these two components.
-            #
-            # From Tristan PM: In rogue 4, EPICS was incorrectly parsing
-            # the EvrV2ChannelReg.DestType enum field which resulted in
-            # All being mapped to 0. It is actually defined to correspond
-            # to 2. This appears as a subtle issue when using rogue 6 to
-            # communicate with the server.
-
-            #  EvrV2CoreTriggers EvrV2ChannelReg[0] EnableReg True
-            self.set_evr_channel_reg_enable(0, True, write_log=write_log)
-            #  EvrV2CoreTriggers EvrV2ChannelReg[0] DestType All
-            self.set_evr_trigger_dest_type(0, "All", write_log=write_log)
-            #  EvrV2CoreTriggers EVrV2TriggerReg[0] Enable Trig True
-            self.set_trigger_enable(0, True, write_log=write_log)
-
-            # Select external flux ramp trigger source
-            self.set_ramp_start_mode(1, write_log=write_log)
-
-            # Configure LMK
-            for bay in lmk_bays:
-                self.set_lmk_reg(bay, 0x146, 0x08, write_log=write_log)
-                self.set_lmk_reg(bay, 0x147, 0x0A, write_log=write_log)
-
-            # Check if receiving timing.  Checks if FPGA recovered
-            # clock is receiving timing data.  Warn if we've just
-            # configured the system for backplane or fiber timing but
-            # not receiving any external timing data.  Have to wait a
-            # second for timing to come in after crossbar
-            # configuration change.
-            time.sleep(1)
-            status = self.get_timing_link_up()
-            if status != 1:
-                self.log(f'\033[91mConfigured for {mode} timing but not receiving external timing data after waiting 1 second.\033[0m',
-                         self.LOG_ERROR) # color red
+        cryodaq.timing.select(self._session, mode)
+        cryodaq.tracking.set_trigger_source(self._session)
