@@ -2043,7 +2043,45 @@ class SmurfTuneMixin(SmurfBase):
     @set_action()
     def fast_relock(self, band):
         """
+        Relocks a band by having the firmware load the tune file directly.
+
+        Points the rogue CryoChannels device at ``self.tune_file`` and
+        triggers its tune loader, which reads the file from disk and
+        writes every assigned resonance's offset, eta and tone power
+        itself.  That loader applies the file verbatim, so unlike
+        :func:`relock` nothing sanitized by :func:`load_tune` protects it.
+        The file is therefore checked with :func:`validate_tune` first
+        and this raises if anything the firmware cannot hold is found.
+
+        Args
+        ----
+        band : int
+            The band to relock.
+
+        Raises
+        ------
+        ValueError
+            If no tune file is loaded, or the file on disk holds values
+            outside the firmware register ranges (see
+            :func:`validate_tune`).  Re-run :func:`setup_notches` or use
+            :func:`relock`, which applies the sanitized tune.
         """
+        tune_file = getattr(self, 'tune_file', None)
+        if tune_file is None or not os.path.exists(tune_file):
+            raise ValueError(
+                f'fast_relock: no tune file to load ({tune_file}). '
+                'Run load_tune or setup_notches first.')
+        on_disk = np.load(self.tune_file, allow_pickle=True).item()
+        if band not in on_disk:
+            raise ValueError(
+                f'fast_relock: band {band} not in {self.tune_file}')
+        problems = self.validate_tune({band: on_disk[band]}, clip=False)
+        if problems:
+            raise ValueError(
+                f'fast_relock: {self.tune_file} band {band} has values the '
+                f'firmware cannot hold ({problems[band]}); the firmware tune '
+                'loader would fail. Use relock, which applies the sanitized '
+                'tune, or re-run setup_notches.')
         self.log(f'Fast relocking with: {self.tune_file}')
         self.set_tune_file_path(self.tune_file)
         self.set_load_tune_file(band, 1)

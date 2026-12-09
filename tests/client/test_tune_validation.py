@@ -247,6 +247,41 @@ class TestRelock:
         assert dict(calls)['amplitudeScale'].sum() == 0
 
 
+class TestFastRelock:
+    def _save(self, S, tmp_path, tune):
+        path = tmp_path / 'tune.npy'
+        np.save(path, tune, allow_pickle=True)
+        S.load_tune(str(path), last_tune=False)
+        return str(path)
+
+    def test_refuses_unsanitized_file_on_disk(self, offline_smurf, tmp_path):
+        """load_tune fixes the dict in memory, but the firmware loader
+        reads the file, so fast_relock must refuse a bad file."""
+        S = offline_smurf
+        self._save(S, tmp_path, make_tune(eta_scaled=2.5))
+        # the in-memory copy is clean after load_tune...
+        assert S.validate_tune(clip=False) == {}
+        calls = capture_caputs(S)
+        with pytest.raises(ValueError, match='firmware cannot hold'):
+            S.fast_relock(0)
+        assert calls == []
+
+    def test_clean_file_triggers_loader(self, offline_smurf, tmp_path):
+        S = offline_smurf
+        self._save(S, tmp_path, make_tune())
+        calls = capture_caputs(S)
+        S.fast_relock(0)
+        assert [c[0] for c in calls] == ['tuneFilePath', 'loadTuneFile']
+
+    def test_missing_band_or_file(self, offline_smurf, tmp_path):
+        S = offline_smurf
+        with pytest.raises(ValueError, match='no tune file'):
+            S.fast_relock(0)
+        self._save(S, tmp_path, make_tune())
+        with pytest.raises(ValueError, match='band 3 not in'):
+            S.fast_relock(3)
+
+
 class TestSetterRangeChecks:
     def test_att_uc_rejects_out_of_range(self, offline_smurf):
         S = offline_smurf
