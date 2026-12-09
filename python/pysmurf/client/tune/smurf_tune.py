@@ -1945,6 +1945,12 @@ class SmurfTuneMixin(SmurfBase):
 
         if tone_power is None:
             tone_power = self.freq_resp[band]['tone_power']
+        # Check before any register write so a bad tune or argument
+        # fails cleanly instead of after centerFrequency has changed.
+        if not (0 <= tone_power <= 15):
+            raise ValueError(
+                f'relock: tone_power must be in [0, 15]; got {tone_power}. '
+                'Pass tone_power explicitly to override the tune value.')
 
         amplitude_scale = np.zeros(n_channels)
         center_freq = np.zeros(n_channels)
@@ -1952,9 +1958,11 @@ class SmurfTuneMixin(SmurfBase):
         eta_phase = np.zeros(n_channels)
         eta_mag = np.zeros(n_channels)
 
-        # Extract frequencies from dictionary
-        f = [self.freq_resp[band]['resonances'][k]['freq']
-            for k in self.freq_resp[band]['resonances'].keys()]
+        # Extract frequencies from dictionary.  Must be an ndarray so the
+        # equality test below is elementwise even when the tune stores
+        # plain Python floats.
+        f = np.array([self.freq_resp[band]['resonances'][k]['freq']
+            for k in self.freq_resp[band]['resonances'].keys()])
 
         # Populate arrays
         counter = 0
@@ -1996,6 +2004,21 @@ class SmurfTuneMixin(SmurfBase):
                     self.freq_resp[band]['resonances'][k]['eta_phase'])
                 eta_mag[ch] = self.freq_resp[band]['resonances'][k]['eta_scaled']
                 counter += 1
+
+        # Ensure eta mag is in range.  The firmware holds eta as
+        # Cartesian etaI/etaQ in signed fixed point with range [-2, 2);
+        # rogue 6 raises on an out of range write where rogue 4 wrapped
+        # silently.  pysmurf clips eta_scaled to 1 in setup_notches, but
+        # tune files written before that (pysmurf < 11.0.3) can carry
+        # larger values, so clip again here.
+        n_clip = np.sum(eta_mag > self._eta_scaled_max)
+        if n_clip > 0:
+            self.log(
+                f'relock: {n_clip} channels have eta_scaled > '
+                f'{self._eta_scaled_max} (max {np.max(eta_mag):.3f}). '
+                'Clipping. Consider re-running setup_notches.',
+                self.LOG_ERROR)
+        eta_mag = np.clip(eta_mag, 0, self._eta_scaled_max)
 
         # Set the actual variables
         self.set_center_frequency_array(band, center_freq, write_log=write_log,
@@ -4285,6 +4308,188 @@ class SmurfTuneMixin(SmurfBase):
 
         return savedir + ".npy"
 
+    # Largest eta_scaled pysmurf will write to the firmware.  eta is held
+    # in firmware as etaI/etaQ in signed fixed point with range [-2, 2),
+    # so values up to ~2 fit, but pysmurf has always clipped at 1 (see
+    # setup_notches) and a larger eta means a resonator that was not
+    # fit well.
+    _eta_scaled_max = 1.0
+
+    # Tone offset from the subband center, in MHz, that maps to -1.0 in
+    # the firmware centerFrequency register.  The register is
+    # Fixed(24, 23), scaled by freqSpanMHz (1.2 MHz) in the CryoChannels
+    # device, so it holds [-1, 1 - 2**-23) in those units: -1.2 MHz is
+    # representable but +1.2 MHz is not.
+    _center_frequency_max_mhz = 1.2
+    _center_frequency_frac_bits = 23
+
+    def validate_tune(self, freq_resp=None, clip=True, write_log=True):
+        """
+        Checks a tune dictionary for values that cannot be written to
+        the firmware and, optionally, fixes them in place.
+
+        Rogue 6 raises on out of range register writes where rogue 4
+        wrapped silently, so tunes made with older pysmurf (before the
+        eta clipping added in v11.0.3) can fail in :func:`relock`.
+        This is called by :func:`load_tune` on every tune it loads.
+
+        Checks performed per resonance:
+
+        * ``eta_scaled`` > ``_eta_scaled_max`` (1) is clipped.  Negative
+          or non-finite values are reported and the resonance's
+          ``channel`` is set to -1 so :func:`relock` skips it; the value
+          itself is left as recorded.
+        * ``eta_phase`` (degrees) outside [-180, 180) is wrapped.
+          Non-finite values are reported and the resonance's
+          ``channel`` is set to -1.
+        * ``channel`` outside [-1, n_channels), non-integer, None or
+          non-finite is reported and set to -1, so :func:`relock`
+          skips it.  Other accepted values are cast to plain int.
+        * ``offset`` (MHz) outside the range of the firmware
+          ``centerFrequency`` register (-1.2 MHz up to and including
+          the largest positive code, just under +1.2 MHz), or
+          non-finite, is
+          reported and the resonance's ``channel`` is set to -1 so
+          :func:`relock` skips it.  Clipping the offset would place the
+          tone up to a full subband away from the resonator, so the
+          resonator is dropped instead.
+
+        Per band, ``tone_power`` outside [0, 15] is reported but not
+        changed: it is an operator setting that fixes the detector
+        drive power, so pass ``tone_power`` to :func:`relock` instead.
+
+        Args
+        ----
+        freq_resp : dict or None, optional, default None
+            A tune dictionary as stored in a tune file (keys are band
+            numbers).  If None, uses self.freq_resp.
+        clip : bool, optional, default True
+            Whether to fix the values in place.  If False, only report.
+        write_log : bool, optional, default True
+            Whether to log the problems found.
+
+        Returns
+        -------
+        problems : dict
+            Counts of problems found keyed by band, then by name:
+            ``eta_scaled_high``, ``eta_scaled_invalid``,
+            ``eta_phase_wrapped``, ``eta_phase_invalid``,
+            ``channel_invalid``,
+            ``offset_invalid``, ``tone_power_invalid``.  Bands with no
+            problems are omitted.
+        """
+        if freq_resp is None:
+            freq_resp = self.freq_resp
+
+        problems = {}
+        for band, fr in freq_resp.items():
+            if not isinstance(fr, dict) or 'resonances' not in fr:
+                continue
+            counts = {
+                'eta_scaled_high': 0,
+                'eta_scaled_invalid': 0,
+                'eta_phase_wrapped': 0,
+                'eta_phase_invalid': 0,
+                'channel_invalid': 0,
+                'offset_invalid': 0,
+                'tone_power_invalid': 0,
+            }
+            eta_max_seen = 0.0
+
+            try:
+                n_channels = self.get_number_channels(band)
+            except Exception:
+                # Unknown band or no config; skip the channel check.
+                n_channels = None
+
+            tone_power = fr.get('tone_power')
+            if tone_power is not None:
+                if (not np.isfinite(tone_power) or tone_power < 0 or
+                        tone_power > 15):
+                    counts['tone_power_invalid'] += 1
+
+            for res in fr['resonances'].values():
+                eta = res.get('eta_scaled')
+                if eta is not None:
+                    if not np.isfinite(eta) or eta < 0:
+                        # pysmurf never produces these (eta_scaled is an
+                        # absolute value), so flag rather than repair.
+                        counts['eta_scaled_invalid'] += 1
+                        if clip:
+                            res['channel'] = -1
+                    elif eta > self._eta_scaled_max:
+                        counts['eta_scaled_high'] += 1
+                        eta_max_seen = max(eta_max_seen, eta)
+                        if clip:
+                            res['eta_scaled'] = self._eta_scaled_max
+
+                phase = res.get('eta_phase')
+                if phase is not None:
+                    if not np.isfinite(phase):
+                        counts['eta_phase_invalid'] += 1
+                        if clip:
+                            res['channel'] = -1
+                    elif phase < -180 or phase >= 180:
+                        counts['eta_phase_wrapped'] += 1
+                        if clip:
+                            # constant-time wrap into [-180, 180);
+                            # tools.limit_phase_deg loops once per turn
+                            # and would take forever on a huge value
+                            res['eta_phase'] = (phase + 180) % 360 - 180
+
+                if n_channels is not None:
+                    # relock indexes numpy arrays with the channel, so it
+                    # must be a finite integer-valued number in range
+                    # (None, nan, strings and fractions all fail here).
+                    ch = res.get('channel')
+                    try:
+                        ch_ok = (np.isfinite(ch) and int(ch) == ch and
+                                 -1 <= ch < n_channels)
+                    except (TypeError, ValueError, OverflowError):
+                        ch_ok = False
+                    if not ch_ok:
+                        counts['channel_invalid'] += 1
+                        if clip:
+                            res['channel'] = -1
+                    elif clip and not (type(ch) is int or
+                                       isinstance(ch, np.integer)):
+                        # bool or float: numpy treats a bool index as a
+                        # mask and rejects a float one
+                        res['channel'] = int(ch)
+
+                offset = res.get('offset')
+                if offset is not None:
+                    fmax = self._center_frequency_max_mhz
+                    # Fixed(24, 23) register holds [-1, 1 - 2**-23] in
+                    # units of fmax; the largest positive code is just
+                    # under +fmax.
+                    fmax_pos = fmax * (
+                        1 - 2.0 ** -self._center_frequency_frac_bits)
+                    if (not np.isfinite(offset) or offset > fmax_pos or
+                            offset < -fmax):
+                        counts['offset_invalid'] += 1
+                        if clip:
+                            res['channel'] = -1
+
+            if any(counts.values()):
+                problems[band] = counts
+                if write_log:
+                    action = 'Fixed' if clip else 'Not fixed'
+                    if clip and counts['tone_power_invalid']:
+                        action += (' (tone_power is only reported; pass '
+                                   'tone_power to relock to override it)')
+                    msg = ', '.join(f'{k}={v}' for k, v in counts.items()
+                                    if v)
+                    if counts['eta_scaled_high']:
+                        msg += f' (max eta_scaled {eta_max_seen:.3f})'
+                    self.log(
+                        f'validate_tune: band {band}: {msg}. {action}. '
+                        'This tune was likely made with an older pysmurf; '
+                        'consider re-running setup_notches.',
+                        self.LOG_ERROR)
+
+        return problems
+
     @set_action()
     def load_tune(self, filename=None, override=True, last_tune=True, band=None):
         """
@@ -4317,6 +4522,10 @@ class SmurfTuneMixin(SmurfBase):
 
         fs = np.load(filename, allow_pickle=True).item()
         self.log('Done loading tuning')
+
+        # Fix up anything that would be rejected by the firmware.  Older
+        # tune files may hold values that rogue 4 silently wrapped.
+        self.validate_tune(fs, clip=True)
 
         if override:
             if band is None:
