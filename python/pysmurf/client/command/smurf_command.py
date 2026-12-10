@@ -151,14 +151,24 @@ class SmurfCommandMixin(SmurfBase):
         """
         def mark(func):
             def skipper(self, *args, **kwargs):
-                if self.platform_has(pattern):
+                if self._has_or_skips(pattern, func.__name__):
                     return func(self, *args, **kwargs)
-                print(f'Function {func.__name__} called, but this platform has no {pattern}. '
-                      'Skipping call and returning None!')
                 return None
             skipper.__name__, skipper.__doc__ = func.__name__, func.__doc__
             return skipper
         return mark
+
+    def _has_or_skips(self, pattern, name):
+        """Whether the platform has the hardware ``pattern`` reaches; say so once when it does not.
+
+        The check behind :func:`_needs`, for a method that must validate its
+        arguments before deciding whether there is anything to write to.
+        """
+        if self.platform_has(pattern):
+            return True
+        print(f'Function {name} called, but this platform has no {pattern}. '
+              'Skipping call and returning None!')
+        return False
 
     def _caput(self, pvname, val, index=-1, cast_type=True, write_log=False, log_level=None,
                execute=True, wait_before=None, wait_after=None, wait_done=True, **kwargs):
@@ -1997,6 +2007,15 @@ class SmurfCommandMixin(SmurfBase):
         :func:`get_amplitude_scale_array` : Gets all channel amplitudes.
         :func:`set_amplitude_scale_channel` : Sets one channel.
         """
+        if val is None:
+            raise ValueError(
+                'set_amplitude_scale_array: amplitudes must be in [0, 15]; '
+                'got None')
+        val = np.array(val)
+        if np.any(val < 0) or np.any(val > 15) or not np.all(np.isfinite(val)):
+            raise ValueError(
+                'set_amplitude_scale_array: amplitudes must be in [0, 15]; '
+                f'got min={np.min(val)}, max={np.max(val)}')
         self._set_by_name(
             f'band[{band}].tone.amplitude',
             np.array(val).astype(np.uint32),
@@ -4853,6 +4872,9 @@ class SmurfCommandMixin(SmurfBase):
         :func:`get_amplitude_scale_channel` : Gets this channel's amplitude.
         :func:`set_amplitude_scale_array` : Sets all channels at once.
         """
+        if val is None or not (0 <= val <= 15):
+            raise ValueError(
+                f'set_amplitude_scale_channel: amplitude must be in [0, 15]; got {val}')
         self._set_by_name(
             f'band[{band}].channel[{channel}].tone.amplitude',
             np.uint32(val),
@@ -5008,7 +5030,6 @@ class SmurfCommandMixin(SmurfBase):
                 'integer in [0,1,2,3,4,5,6,7] ...'
         return bay
 
-    @_needs('bay[*].attenuator[*].uc')
     def set_att_uc(self, b, val, **kwargs):
         """Set the up-converter (UC) RF attenuator for a 500 MHz band.
 
@@ -5040,6 +5061,12 @@ class SmurfCommandMixin(SmurfBase):
         ``att_uc`` field of the per-band block in the pysmurf
         configuration file and is applied during :func:`setup`.
         """
+        if val is None or not np.isfinite(val) or not (0 <= val <= 31):
+            raise ValueError(
+                f'set_att_uc: attenuator setting must be an integer in [0, 31]; '
+                f'got {val}')
+        if not self._has_or_skips('bay[*].attenuator[*].uc', 'set_att_uc'):
+            return None
         att = int(self.band_to_att(b))
         bay = self.band_to_bay(b)
         self._set_by_name(f'bay[{bay}].attenuator[{att}].uc', val, **kwargs)
@@ -5075,7 +5102,6 @@ class SmurfCommandMixin(SmurfBase):
         return self._get_by_name(f'bay[{bay}].attenuator[{att}].uc', **kwargs)
 
 
-    @_needs('bay[*].attenuator[*].dc')
     def set_att_dc(self, b, val, **kwargs):
         """Set the down-converter (DC) RF attenuator for a 500 MHz band.
 
@@ -5107,6 +5133,12 @@ class SmurfCommandMixin(SmurfBase):
         ``att_dc`` field of the per-band block in the pysmurf
         configuration file and is applied during :func:`setup`.
         """
+        if val is None or not np.isfinite(val) or not (0 <= val <= 31):
+            raise ValueError(
+                f'set_att_dc: attenuator setting must be an integer in [0, 31]; '
+                f'got {val}')
+        if not self._has_or_skips('bay[*].attenuator[*].dc', 'set_att_dc'):
+            return None
         att = int(self.band_to_att(b))
         bay = self.band_to_bay(b)
         self._set_by_name(f'bay[{bay}].attenuator[{att}].dc', val, **kwargs)

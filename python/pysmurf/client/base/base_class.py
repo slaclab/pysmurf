@@ -43,7 +43,9 @@ class SmurfBase:
     server_addr: str or None
         The server address
     server_port: int, optional, default 9000
-        The server port on the server to connect to
+        The ZMQ server port to connect to. Hardware rogue servers use
+        ``9000 + 3 * slot``; emulator servers use port 9000. Pass the
+        matching hardware port explicitly.
     offline : bool, optional, default False
         Whether to run in offline mode (no rogue) or not. This
         will break many things. Default is False.
@@ -145,6 +147,9 @@ class SmurfBase:
                 # own tree, outside the platform map; it is reached directly.
                 import pyrogue.interfaces
                 self._atca = pyrogue.interfaces.VirtualClient(addr=self._server_addr, port=self._atca_port)
+                # Set a 30s timeout. And warn every 5s.  Without this a wedged
+                # atca_monitor can block reads (e.g. hardware logging) forever.
+                self._atca.setTimeout(5000, 30000)  # ms
                 if self._atca.root is None:
                     self.log(f"Could not connect to ATCA monitor at port {self._atca_port}.")
                 self._atca._monEnable = False
