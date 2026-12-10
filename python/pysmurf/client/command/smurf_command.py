@@ -5494,8 +5494,11 @@ class SmurfCommandMixin(SmurfBase):
         scan needs a system configured by a server of this version; a
         lane whose sampler is not alive ends NOT_ENABLED. A scan is
         refused, with reads only, while the bay's link is down unless
-        ``options`` holds ``--force``. Once scanning, a run cannot be
-        stopped; it ends on its own.
+        ``options`` holds ``--force``. A Stop of the server's node ends
+        the run at its next point once the server's surf runner takes
+        an abort callable; the pinned v2.9.1 image's runner sees a stop
+        through Ctrl-C only, so there a run ends on its own and a Stop
+        waits for it, holding the server's request thread.
 
         Args
         ----
@@ -5513,8 +5516,9 @@ class SmurfCommandMixin(SmurfBase):
             a GT are refused.
         out_dir : str or None, optional, default None
             Directory, as the server sees it, that the run folder is
-            made in. None uses this client's output directory. Unused
-            in Status mode.
+            made in. None uses this client's ``output_dir``, a host path
+            the server reaches only through its ``/data`` bind mount.
+            Unused in Status mode.
         line_rate_gbps : float or None, optional, default None
             Line rate recorded with the results. None keeps the
             server's, the image's 12.285 Gb/s.
@@ -5522,7 +5526,8 @@ class SmurfCommandMixin(SmurfBase):
             Wait for the run to end and return its result. False
             returns None as soon as it has started.
         timeout : float or None, optional, default None
-            Seconds to wait. None waits as long as the run takes.
+            Seconds to wait. None waits without bound; an Eye run takes
+            minutes and a Margin run longer.
         \**kwargs
             Arbitrary keyword arguments.  Passed on to the register
             reads and writes; see :func:`_caget` and :func:`_caput`.

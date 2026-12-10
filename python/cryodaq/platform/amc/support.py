@@ -24,6 +24,7 @@
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
 import argparse
+import inspect
 import logging
 import os
 import shlex
@@ -33,7 +34,6 @@ import pyrogue as pr
 
 from cryodaq._errors import ConnectError
 from cryodaq.platform import _umux_support, amc
-from cryodaq.server._firmware import read_version
 from cryodaq.server._setup import PlatformSupport, Setup, StepError, load_layers
 
 __all__ = ['AmcSupport', 'AmcSetup', 'RxEyeScan']
@@ -198,6 +198,9 @@ class AmcSupport(PlatformSupport):
         # emulation) is taken to run the image the server ships.
         drp = True
         if transport.probes_firmware:
+            # Imported here: the module brings the rest of rogue with it, which the configuration
+            # procedure's checks run without
+            from cryodaq.server._firmware import read_version
             version = read_version(transport.srp, transport.register_nodes, transport.register_offset,
                                    where=transport.name).fpga_version
             drp = version >= amc.GT_DRP_FROM
@@ -248,9 +251,12 @@ class RxEyeScan(pr.Process):
     What it found: ``Summary`` (Status mode's per-lane lines, or how many lanes
     were scanned and where), ``RunFolder`` (the run's files on the server) and
     ``ExitCode`` (the runner's: 0 when every lane ended OK or CLOSED, 2
-    otherwise; -1 before a run). A run cannot be stopped once it is scanning:
-    the runner takes its stop request from Ctrl-C only, so ``Stop`` waits for
-    the run to end.
+    otherwise; -1 before a run). ``Stop`` ends the run at its next point when
+    the server's surf runner takes an abort callable (surf after v2.78.0: the
+    lane in progress restores its registers and ends ABORTED, the lanes after
+    it are skipped, exit code 2); the v2.78.0 runner of the pinned image sees a
+    stop through Ctrl-C only, so there ``Stop`` waits for the run to end and
+    holds the server's request thread meanwhile.
     """
 
     # The serial rate of the MicrowaveMuxBpEthGen2 GT IP (307.125 MHz reference,
@@ -348,11 +354,16 @@ class RxEyeScan(pr.Process):
                 code = 0
             else:
                 version = self.root.getNode(amc.CARRIER.AXI_VERSION)
+                # A Stop clears the process's run flag; a runner that takes an abort callable
+                # (surf after v2.78.0) polls it and ends the lane in progress ABORTED.
+                abort = {}
+                if 'isAborted' in inspect.signature(es.runEyeScan).parameters:
+                    abort['isAborted'] = lambda: not self._runEn
                 code = es.runEyeScan(args, run, targets, version=version, extraMeta={
                     'bay': self._bay,
                     'jesdRxEnable': f'0x{enable:X}',
                     'resetScope': 'none: passive scan, JesdRx.ResetGTs never pulsed',
-                })
+                }, **abort)
                 lines = [f'{args.mode} of lane(s) {run.lanes}: exit code {code}; files in {folder}']
                 self.RunFolder.set(folder)
             if skipped:
