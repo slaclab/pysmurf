@@ -70,7 +70,7 @@ class Common(pyrogue.Root):
 
         # Attach the cryo channel operations to each band's CryoChannels
         # device, unless the loaded CryoDet package defines them itself (its
-        # releases up to v2.6.0 do). This must happen after the FPGA is in the
+        # releases up to v2.7.0 do). This must happen after the FPGA is in the
         # tree and before start(), which is when pyrogue seals it against
         # further additions. See pysmurf.core.operations.
         pysmurf.core.operations.attach_all_cryo_operations(self._fpga)

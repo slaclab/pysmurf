@@ -11,15 +11,16 @@
 #    pr.Process devices and 6 dispatch commands, at
 #        AMCc.FpgaTopLevel.AppTop.AppCore.SysgenCryo.Base[i].CryoChannels.<name>
 #    with the names, types, modes and descriptions cryo-det's CryoChannels gave
-#    them up to release MicrowaveMuxBpEthGen2_v2.6.0 (commit e86e81bb), from
-#    which they are transcribed ('self' -> 'ch'; runEtaScan's eval() of a
+#    them up to release MicrowaveMuxBpEthGen2_v2.7.0 (last changed at commit
+#    e86e81bb, v2.6.0), from which they are transcribed ('self' -> 'ch'; runEtaScan's eval() of a
 #    stored string replaced by ast.literal_eval()).
 #
-#    A firmware package that defines the operations itself (v2.6.0 and every
-#    earlier release) keeps them: nothing is added to a device that already
-#    has any of these nodes, and the names it lacks are logged. A package
-#    without them gets all 29 from here. The check comes before anything is
-#    added, so a device is either left as the firmware built it or carries
+#    A firmware package that defines the operations itself (v2.7.0 and every
+#    earlier release) keeps them: nothing is added to a device that has the
+#    nodes every such release shares, and the names it lacks are logged. A
+#    package without them gets all 29 from here. A device with some other
+#    subset matches no release and is refused. The check comes before anything
+#    is added, so a device is either left as the firmware built it or carries
 #    pysmurf's complete set, never a mixture of the two.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
@@ -92,6 +93,18 @@ OPERATION_COMMANDS = (
 
 OPERATION_NODES = OPERATION_VARIABLES + OPERATION_PROCESSES + OPERATION_COMMANDS
 
+# The five nodes that some cryo-det release carrying the operations lacks
+# (SerialFindFreq arrived in v1.0.3, NewSerialGradientDescent in v2.3.0,
+# etaScanMaxMag in v2.5.1). The other 24 are in every one of them, so a
+# device with only part of that set matches no release.
+_NOT_IN_EVERY_RELEASE = frozenset((
+    'etaScanMaxMag',
+    'UseNewSerialGradientDescent',
+    'NewSerialGradientDescent',
+    'SerialFindFreq',
+    'runSerialFindFreq',
+))
+
 
 def _exists(dev, name):
     """Would adding a node called ``name`` to ``dev`` collide?
@@ -110,10 +123,13 @@ def attach_cryo_operations(cryo_channels: pr.Device, *,
     Must be called after the device is in the tree but before ``Root.start()``:
     ``add()`` refuses to touch a started tree.
 
-    A device that already has any of ``OPERATION_NODES`` belongs to a CryoDet
-    package that defines the operations itself; it is left as built, and the
-    names it lacks are logged at WARNING. A device with none of them gets all
-    29. Nothing is ever added to a device that has some.
+    A device that has the 24 of ``OPERATION_NODES`` every release shares
+    belongs to a CryoDet package that defines the operations itself; it is
+    left as built, and the names it lacks are logged at WARNING. A device with
+    none of them gets all 29. A device with any other subset matches no
+    release: ``pyrogue.NodeError`` is raised and nothing is added, since one
+    package's algorithms over another's parameters is exactly the mixture the
+    check exists to prevent.
 
     ``label`` is how the device is named in log messages. It has to be passed
     in: a pyrogue node does not know where it lives until the root is started,
@@ -122,12 +138,25 @@ def attach_cryo_operations(cryo_channels: pr.Device, *,
 
     Returns True if pysmurf's operations were attached, False if the
     firmware's were kept.
+
+    Raises
+    ------
+    pyrogue.NodeError
+        The device has some of the nodes but not the 24 common to every
+        release.
     """
     label = label or cryo_channels.name
 
     present = [n for n in OPERATION_NODES if _exists(cryo_channels, n)]
     if present:
         missing = [n for n in OPERATION_NODES if n not in present]
+        unexpected = [n for n in missing if n not in _NOT_IN_EVERY_RELEASE]
+        if unexpected:
+            raise pr.NodeError(
+                f"{label}: found {len(present)} of the {len(OPERATION_NODES)} "
+                f"cryo tuning operation nodes ({', '.join(present)}) but not "
+                f"{', '.join(unexpected)}. That matches no cryo-det release, "
+                "so the operations are neither kept nor attached.")
         cryo_channels._log.info(
             "%s: the firmware package defines %d of the %d cryo tuning "
             "operation nodes itself; keeping them, attaching none.",
@@ -136,9 +165,7 @@ def attach_cryo_operations(cryo_channels: pr.Device, *,
             cryo_channels._log.warning(
                 "%s: the firmware package's cryo tuning operations lack %d "
                 "node(s) this pysmurf knows, which a client that uses them "
-                "will not find: %s. Releases v2.5.1 and v2.6.0 of cryo-det "
-                "define them all, and so does pysmurf for a package that "
-                "defines none.",
+                "will not find: %s.",
                 label, len(missing), ', '.join(missing))
         return False
 

@@ -41,7 +41,7 @@ This script validates [pysmurf.core.operations](../../python/pysmurf/core/operat
 
 Unlike the other scripts here it does not exercise the [SmurfProcessor](../../python/pysmurf/core/devices/_SmurfProcessor.py) data path. It builds throwaway pyrogue devices that stand in for one band's `CryoChannels` (512 channels over a +/-1.2 MHz span), so it needs neither hardware nor an installed CryoDet package and runs anywhere `rogue` is importable.
 
-The script performs 13 checks, covering that the attach places all 29 nodes where they belong, that command arguments and descriptions are kept, that `attach_all` skips bands with no `CryoChannels` and propagates errors from the ones it does find, and that a CryoDet package which defines these nodes itself (its releases up to v2.6.0) is left as it is, with the nodes it lacks named in a warning. The test fails if any check fails.
+The script performs 14 checks, covering that the attach places all 29 nodes where they belong, that command arguments and descriptions are kept, that `attach_all` skips bands with no `CryoChannels` and propagates errors from the ones it does find, and that a CryoDet package which defines these nodes itself (its releases up to v2.7.0) is left as it is, with the nodes it lacks named in a warning, and that a package with a subset of them matching no release is refused. The test fails if any check fails.
 
 It does not check that the operations themselves work against real firmware; that needs a carrier.
 

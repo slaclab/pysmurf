@@ -12,8 +12,9 @@
 # Needs no hardware and no CryoDet package: it builds throwaway pyrogue devices
 # that stand in for one band's CryoChannels, so it can run anywhere rogue is
 # importable. What it covers is that the attach puts all 29 nodes where they
-# belong, and that a CryoDet package which still defines them itself is refused
-# with a message that says so.
+# belong, that a CryoDet package which still defines them itself is left as it
+# is with the nodes it lacks named in a warning, and that a device with a
+# subset of them matching no release is refused.
 #
 # It does not check that the operations themselves work; that needs a carrier.
 #-----------------------------------------------------------------------------
@@ -60,8 +61,8 @@ FIRMWARE_RELEASES = {
     # v2.3.0 .. v2.5.0: etaScanMaxMag not added yet. This is also the
     # generation slaclab/zcu208-cryo-det pins for the RFSoC build.
     'v2.5.0': ('etaScanMaxMag',),
-    # v2.5.1 and v2.6.0: all 29.
-    'v2.6.0': (),
+    # v2.5.1 .. v2.7.0: all 29 (v2.7.1 is the first release without them).
+    'v2.7.0': (),
 }
 
 # Nodes releases up to v2.5.1 carry that pysmurf does not own: cryo-det removed
@@ -209,8 +210,8 @@ def check_every_real_release_is_left_alone_and_its_gaps_named():
             assert warnings == [], f"{release}: a complete package drew a warning: {warnings}"
 
 
-def check_any_single_node_is_enough_to_keep_the_firmwares():
-    """One node out of the 29 means the firmware owns the operations: no partial attach.
+def check_a_single_stray_node_is_refused_and_the_tree_left_untouched():
+    """One node out of the 29 matches no release: NodeError, nothing attached, nothing kept.
 
     Every name is checked individually because the decision surface is the
     whole node table: a node left out of the OPERATION_* tuples would be
@@ -226,10 +227,28 @@ def check_any_single_node_is_enough_to_keep_the_firmwares():
         else:
             ch.add(pr.LocalVariable(name=name, value=0))
         before = list(ch.nodes)
-        with Captured(ch) as log:
-            attached = ops.attach_cryo_operations(ch)
-        assert attached is False and list(ch.nodes) == before, f"{name}: attached anyway"
-        assert log.at('WARNING') and name not in Captured.names_in(log.at('WARNING')[0]), f"{name}: {log.records}"
+        try:
+            ops.attach_cryo_operations(ch)
+        except pr.NodeError as e:
+            assert name in str(e), f"{name}: not named in {e}"
+        else:
+            raise AssertionError(f"{name}: a lone node was accepted")
+        assert list(ch.nodes) == before, f"{name}: the tree was modified"
+
+
+def check_a_subset_matching_no_release_is_refused():
+    """The 24 common nodes minus one is not a release either; the 24 alone is (v0.0.1's shape)."""
+    common = [n for n in ops.OPERATION_NODES if n not in _CryoOperations._NOT_IN_EVERY_RELEASE]
+    assert len(common) == 24, len(common)
+    for dropped in common:
+        ch = make_cryo_channels()
+        add_firmware_operations(ch, skip=tuple(_CryoOperations._NOT_IN_EVERY_RELEASE) + (dropped,))
+        try:
+            ops.attach_cryo_operations(ch)
+        except pr.NodeError as e:
+            assert dropped in str(e)
+        else:
+            raise AssertionError(f"accepted a package lacking {dropped}")
 
 
 def check_unrelated_nodes_do_not_block_the_attach():
