@@ -518,13 +518,38 @@ def _add_commands(ch):
         function    = setAmplitudeScales,
     ))
 
+    def _start(process):
+        """Start one of the tuning processes.
+
+        The in-progress flag is raised here, in the command, before the
+        process thread exists: a client that triggers the command and then
+        waits for ``etaScanInProgress`` to fall would otherwise read a 0 left
+        from the previous run and return before this run has begun (the
+        process raises it again itself, which is harmless).
+
+        Nothing is started while a tuning operation is in progress or the
+        process is still running, and the refusal raises: a rogue command is
+        a synchronous call, so the exception reaches the client that
+        triggered it, which otherwise would wait on the other operation as
+        if it were its own. The firmware copy guarded only the gradient
+        descent, and silently, so an eta scan could be started on top of a
+        running descent and a refused descent looked like a finished one.
+        """
+        if ch.etaScanInProgress.get() == 1:
+            raise RuntimeError(
+                f"{process.name} not started: a tuning operation is already in "
+                "progress (etaScanInProgress is 1)")
+        if process.Running.value():
+            raise RuntimeError(f"{process.name} not started: it is still running")
+        ch.etaScanInProgress.set( 1 )
+        process.Start()
+
     def runSerialGradientDescent():
-        if ch.etaScanInProgress.get() != 1:
-            if ch.UseNewSerialGradientDescent.get():
-                ch._log.warning("Using new version of SerialGradientDescent")
-                ch.NewSerialGradientDescent.Start()
-            else:
-                ch.SerialGradientDescent.Start()
+        if ch.UseNewSerialGradientDescent.get():
+            ch._log.warning("Using new version of SerialGradientDescent")
+            _start(ch.NewSerialGradientDescent)
+        else:
+            _start(ch.SerialGradientDescent)
 
     ch.add(pr.LocalCommand(
         name        = "runSerialGradientDescent",
@@ -533,7 +558,7 @@ def _add_commands(ch):
     ))
 
     def runSerialEtaScan():
-        ch.SerialEtaScan.Start()
+        _start(ch.SerialEtaScan)
 
     ch.add(pr.LocalCommand(
         name        = "runSerialEtaScan",
@@ -542,7 +567,7 @@ def _add_commands(ch):
     ))
 
     def runSerialFindFreq():
-        ch.SerialFindFreq.Start()
+        _start(ch.SerialFindFreq)
 
     ch.add(pr.LocalCommand(
         name        = "runSerialFindFreq",

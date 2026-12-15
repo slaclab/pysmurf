@@ -189,6 +189,13 @@ jobs:
           docker container exec server \
             /bin/bash -c "/usr/local/src/pysmurf/tests/core/validate_cryo_operations.py"
 
+      # - Run the 'validate_cryo_processes.py' test script: the tuning
+      #   processes and their run commands against a simulated band.
+      - name: Validate the cryo tuning processes
+        run: |
+          docker container exec server \
+            /bin/bash -c "/usr/local/src/pysmurf/tests/core/validate_cryo_processes.py"
+
   # Client tests
   test-client:
     name: Client Tests

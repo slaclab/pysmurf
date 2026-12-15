@@ -10,9 +10,9 @@
 #    firmware/python/CryoDet/DspCoreLib/CryoDetCmbHcd/_NewSerialGradientDescent.py up to
 #    release MicrowaveMuxBpEthGen2_v2.7.0 (last changed at commit e86e81bb,
 #    v2.6.0). The class body
-#    below is identical to that file's; only this header and the comment above
-#    __all__ differ. Keep it so while firmware packages that still define the
-#    operations are in use: the two copies can then be compared line for line.
+#    below was identical to that file's until the robustness fixes described
+#    in the class docstring, which the firmware copy lacks. A package that
+#    still defines the operations itself is kept as built (_CryoOperations).
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -103,149 +103,184 @@ class NewSerialGradientDescent(pr.Process):
             # have narrowed to less than 2*df
             return (np.abs(posResp) - np.abs(negResp)) / (pos - neg)
 
-        # defer update callbacks
-        with self.root.updateGroup():
-            self.Message.setDisp("Init")
+        amplitudeScale = None
+        try:
+            # defer update callbacks
+            with self.root.updateGroup():
+                self.Message.setDisp("Init")
 
-            # optimisation parameters
-            maxIters    = self.parent.gradientDescentMaxIters.get()
-            numAverages = self.parent.gradientDescentAverages.get()
-            initialStep = self.parent.gradientDescentStepHz.get()*1e-6
-            converge    = self.parent.gradientDescentConvergeHz.get()*1e-6
-            debug       = self.parent.debug.get()
+                # optimisation parameters
+                maxIters    = self.parent.gradientDescentMaxIters.get()
+                numAverages = self.parent.gradientDescentAverages.get()
+                initialStep = self.parent.gradientDescentStepHz.get()*1e-6
+                converge    = self.parent.gradientDescentConvergeHz.get()*1e-6
+                debug       = self.parent.debug.get()
 
-            # Barzilai-Borwein extrapolates a step from two gradients and has no
-            # notion of how wide the resonance is. On a dip narrower than the
-            # extrapolation it steps clean over the feature and lands on the flat
-            # tail, where the gradient - and so the next step - is small enough to
-            # satisfy the convergence test hundreds of kHz off resonance. Bounding
-            # the step keeps the search inside the feature it is measuring, at the
-            # cost of needing more iterations to cover a given distance.
-            maxStep     = _MAX_STEP_PROBES * initialStep
+                # Barzilai-Borwein extrapolates a step from two gradients and has no
+                # notion of how wide the resonance is. On a dip narrower than the
+                # extrapolation it steps clean over the feature and lands on the flat
+                # tail, where the gradient - and so the next step - is small enough to
+                # satisfy the convergence test hundreds of kHz off resonance. Bounding
+                # the step keeps the search inside the feature it is measuring, at the
+                # cost of needing more iterations to cover a given distance.
+                maxStep     = _MAX_STEP_PROBES * initialStep
 
-            # current state after running a coarse resonator search
-            amplitudeScale = self.parent.amplitudeScale.get()
-            freq           = self.parent.centerFrequencyMHz.get()
+                # current state after running a coarse resonator search
+                amplitudeScale = self.parent.amplitudeScale.get()
+                freq           = self.parent.centerFrequencyMHz.get()
 
-            # turn all channels off
-            self.parent.feedbackEnable.set(np.zeros(512, dtype=np.uint))
-            self.parent.amplitudeScale.set(np.zeros(512, dtype=np.uint))
+                # turn all channels off
+                self.parent.feedbackEnable.set(np.zeros(512, dtype=np.uint))
+                self.parent.amplitudeScale.set(np.zeros(512, dtype=np.uint))
 
-            # measure real and imaginary
-            self.parent.etaMag.set(np.ones(512))
-            self.parent.etaPhase.set(np.zeros(512))
+                # measure real and imaginary
+                self.parent.etaMag.set(np.ones(512))
+                self.parent.etaPhase.set(np.zeros(512))
 
-            # only refine channels with a resonatory identified
-            channels = np.where(np.asarray(amplitudeScale) != 0)[0]
+                # only refine channels with a resonatory identified
+                channels = np.where(np.asarray(amplitudeScale) != 0)[0]
 
-            # gradient descent using the Barzilai–Borwein method
-            def gradDescent(channel):
-                # start the optimisation from current state
-                start_freq = freq[channel]
+                # gradient descent using the Barzilai–Borwein method
+                def gradDescent(channel):
+                    # start the optimisation from current state
+                    start_freq = freq[channel]
 
-                # use a fixed step to start
-                step = initialStep
-                f_last, f = start_freq, start_freq + step
-                g_last = calcGrad(channel, f_last, step, numAverages)
-                g = calcGrad(channel, f, step, numAverages)
-
-                i = 0
-                complete = False
-                while i < maxIters:
-                    # scale learning rate and compute next step
-                    df, dg = (f - f_last), (g - g_last)
-                    if (df == 0) or (dg == 0):
-                        # The gradient did not change between two distinct
-                        # frequencies, so there is no curvature to extrapolate
-                        # from. That is a flat region, not a minimum: a constant
-                        # slope, or a channel returning a constant. Reporting it
-                        # as converged would commit a frequency one initial step
-                        # away from the coarse search result on no evidence.
-                        self._log.warning(
-                            f"Channel {channel} gradient stopped changing at {f} MHz "
-                            f"after {i} iterations; no minimum bracketed."
-                        )
-                        return False, f
-
-                    alpha = np.abs(df / dg)
-                    # bound the step to the trust region
-                    step = float(np.clip(-1 * alpha * g, -maxStep, maxStep))
-
-                    # check for convergence. maxStep is much larger than converge,
-                    # so clipping above can never fake a converged step.
-                    if np.abs(step) < converge:
-                        complete = True
-                        break
-                    # update position, bailing out if the step leaves the
-                    # representable range rather than waiting for the probe
-                    # points to saturate
-                    f_next = f + step
-                    if not (min_f <= f_next <= max_f):
-                        self._log.warning(
-                            f"Channel {channel} left representable range at "
-                            f"{f_next} MHz after {i} iterations."
-                        )
-                        return False, f
-                    f_last, g_last = f, g
-                    f = f_next
+                    # use a fixed step to start
+                    step = initialStep
+                    f_last, f = start_freq, start_freq + step
+                    g_last = calcGrad(channel, f_last, step, numAverages)
                     g = calcGrad(channel, f, step, numAverages)
-                    if debug > 0:
-                        self._log.info(f"Iter {i}: f={f} step={step}")
-                        self._log.info(f"          grad={g}")
+
+                    i = 0
+                    complete = False
+                    while i < maxIters:
+                        # scale learning rate and compute next step
+                        df, dg = (f - f_last), (g - g_last)
+                        if (df == 0) or (dg == 0):
+                            # The gradient did not change between two distinct
+                            # frequencies, so there is no curvature to extrapolate
+                            # from. That is a flat region, not a minimum: a constant
+                            # slope, or a channel returning a constant. Reporting it
+                            # as converged would commit a frequency one initial step
+                            # away from the coarse search result on no evidence.
+                            self._log.warning(
+                                f"Channel {channel} gradient stopped changing at {f} MHz "
+                                f"after {i} iterations; no minimum bracketed."
+                            )
+                            return False, f, i
+
+                        alpha = np.abs(df / dg)
+                        # bound the step to the trust region
+                        step = float(np.clip(-1 * alpha * g, -maxStep, maxStep))
+
+                        # check for convergence. maxStep is much larger than converge,
+                        # so clipping above can never fake a converged step.
+                        if np.abs(step) < converge:
+                            complete = True
+                            break
+                        # update position, bailing out if the step leaves the
+                        # representable range rather than waiting for the probe
+                        # points to saturate
+                        f_next = f + step
+                        if not (min_f <= f_next <= max_f):
+                            self._log.warning(
+                                f"Channel {channel} left representable range at "
+                                f"{f_next} MHz after {i} iterations."
+                            )
+                            return False, f, i
+                        f_last, g_last = f, g
+                        f = f_next
+                        g = calcGrad(channel, f, step, numAverages)
+                        if debug > 0:
+                            self._log.info(f"Iter {i}: f={f} step={step}")
+                            self._log.info(f"          grad={g}")
+                        i += 1
+
+                    if not complete:
+                        self._log.warning(f"Gradient descent failed to converge on channel {channel}.")
+                    elif debug > 0:
+                        self._log.info(f"Converged after {i} iterations.")
+
+                    return complete, f, i
+
+                tot = len(channels)
+                i = 0
+                # per-band summary, logged at WARNING so it shows at the
+                # server's default level
+                n_iters      = []
+                n_converged  = 0
+                n_outOfRange = 0
+                for channel in channels:
+                    self.Message.setDisp(f"Tuning Channel {channel}")
+                    self.Progress.set(i / tot)
                     i += 1
 
-                if not complete:
-                    self._log.warning(f"Gradient descent failed to converge on channel {channel}.")
-                elif debug > 0:
-                    self._log.info(f"Converged after {i} iterations.")
+                    if debug > 0:
+                        self._log.info(" ")
+                        self._log.info("Tuning channel " + str(channel))
+                        self._log.info(" ")
 
-                return complete, f
+                    # turn on this channel
+                    self.parent.CryoChannel[channel].amplitudeScale.set( amplitudeScale[channel] )
 
-            tot = len(channels)
-            i = 0
-            for channel in channels:
-                self.Message.setDisp(f"Tuning Channel {channel}")
-                self.Progress.set(i / tot)
-                i += 1
-
-                if debug > 0:
-                    self._log.info(" ")
-                    self._log.info("Tuning channel " + str(channel))
-                    self._log.info(" ")
-
-                # turn on this channel
-                self.parent.CryoChannel[channel].amplitudeScale.set( amplitudeScale[channel] )
-
-                try:
-                    # run the gradient descent on this channel. Only catch the
-                    # errors this routine raises for itself; anything else (a
-                    # failed register transaction, say) is a systemic problem
-                    # and must not be reported once per channel.
                     try:
-                        complete, f = gradDescent(channel)
-                    except (_GradientUnmeasurable, ValueError) as e:
-                        self._log.error(f"Gradient descent on channel {channel} raised {e}.")
-                        complete, f = False, freq[channel]
+                        # run the gradient descent on this channel. Only catch the
+                        # errors this routine raises for itself; anything else (a
+                        # failed register transaction, say) is a systemic problem
+                        # and must not be reported once per channel.
+                        try:
+                            complete, f, n = gradDescent(channel)
+                        except (_GradientUnmeasurable, ValueError) as e:
+                            self._log.error(f"Gradient descent on channel {channel} raised {e}.")
+                            complete, f, n = False, freq[channel], 0
+                        n_iters.append(n)
 
-                    # check result is in range
-                    if not (min_f <= f <= max_f):
-                        # reset to its starting point
-                        self.parent.CryoChannel[channel].centerFrequencyMHz.set(freq[channel])
-                        self._log.warning(f"Channel {channel} is out of range. Skipping.")
-                    elif complete:
-                        self.parent.CryoChannel[channel].centerFrequencyMHz.set(f)
-                    else:
-                        # reset to its starting point
-                        self.parent.CryoChannel[channel].centerFrequencyMHz.set(freq[channel])
-                        self._log.warning(f"Center frequency for channel {channel} not updated.")
-                finally:
-                    # always drop this channel's tone before moving to the next,
-                    # otherwise a skipped channel contaminates every later one
-                    self.parent.CryoChannel[channel].amplitudeScale.set( 0 )
+                        # check result is in range. The starting point is
+                        # clipped too: a tone at the register's largest value
+                        # reads back as a MHz value that does not round-trip
+                        # through the setter.
+                        if not (min_f <= f <= max_f):
+                            # reset to its starting point
+                            self.parent.CryoChannel[channel].centerFrequencyMHz.set(_clip_freq(freq[channel]))
+                            self._log.warning(f"Channel {channel} is out of range. Skipping.")
+                            n_outOfRange += 1
+                        elif complete:
+                            self.parent.CryoChannel[channel].centerFrequencyMHz.set(f)
+                            n_converged += 1
+                        else:
+                            # reset to its starting point
+                            self.parent.CryoChannel[channel].centerFrequencyMHz.set(_clip_freq(freq[channel]))
+                            self._log.warning(f"Center frequency for channel {channel} not updated.")
+                    finally:
+                        # always drop this channel's tone before moving to the next,
+                        # otherwise a skipped channel contaminates every later one
+                        self.parent.CryoChannel[channel].amplitudeScale.set( 0 )
 
-            # reset tone power to initial state
-            self.parent.amplitudeScale.set( amplitudeScale )
+                if tot:
+                    self._log.warning(
+                        f"Gradient descent on {tot} channels: {n_converged} converged, "
+                        f"{tot - n_converged - n_outOfRange} did not, {n_outOfRange} out of range; "
+                        f"iterations mean {np.mean(n_iters):.1f}, max {max(n_iters)} "
+                        f"(limit {maxIters})")
+
+        except Exception as e:
+            self.Message.setDisp(f"Stopped after error: {type(e).__name__}: {e}")
+            raise
+        finally:
+            # always leave the band as it was found and the flag clear (see
+            # SerialGradientDescent)
+            try:
+                if amplitudeScale is not None:
+                    self.parent.amplitudeScale.set( amplitudeScale )
+            except Exception as e:
+                # the flag must clear even if this write fails, or a client
+                # waiting on it hangs; the error is reported through Message
+                # and the client puts the tones back itself
+                self.Message.setDisp(f"Stopped after error: {type(e).__name__}: {e}")
+                self._log.error(f"{self.name}: {type(e).__name__}: {e}")
+                raise
+            finally:
+                self.parent.etaScanInProgress.set( 0 )
 
         self.Progress.set(1.0)
-        self.Message.setDisp(f"Done")
-        self.parent.etaScanInProgress.set( 0 )
+        self.Message.setDisp("Done")
