@@ -45,6 +45,16 @@ The script performs 14 checks, covering that the attach places all 29 nodes wher
 
 It does not check that the operations themselves work against real firmware; that needs a carrier.
 
+### validate_cryo_processes.py
+
+This script validates the behaviour of the tuning processes in [pysmurf.core.operations](../../python/pysmurf/core/operations) (`SerialGradientDescent`, `SerialEtaScan`, `SerialFindFreq`) and of the commands that start them.
+
+It builds a pyrogue root holding a stand-in for one band's `CryoChannels` whose per-channel variables are backed by a software resonator model (a Lorentzian dip per channel), and whose centre-frequency setter refuses a value outside the +/-1.2 MHz the `Fixed(24,23)` register can hold, the way rogue 6 does. It needs neither hardware nor an installed CryoDet package.
+
+The script performs 9 checks: the descent converges from tens of kHz off resonance and reports a one-line WARNING summary per band (channels, converged, out of range, iterations mean and max); a tone whose probes would cross the edge of the band is left in place instead of killing the process; a channel that runs out of iterations is left at its last update rather than at a probe point; a process that dies on an exception clears `etaScanInProgress`, restores the tone amplitudes and reports the error in its `Message`; a process whose tone restore itself fails (the register link is down) still clears the flag and reports the error; the eta scan measures a finite eta and turns off an edge channel; the find-freq sweep locates a dip; and the run commands raise `etaScanInProgress` before they return and raise, rather than silently doing nothing, when asked to start on top of a running process. The test fails if any check fails.
+
+It does not check tuning on real resonators; that needs a cold carrier.
+
 ### profile_smurf_processor.py
 
 This script can be used to profile different section of the [SmurfProcessor](../../src/smurf/core/processors/SmurfProcessor.cpp) C++ device. In order to get profile data, the SMuRF processor needs to be modified by adding `TimerWithStats` objects (available in [Timer.h](../../include/smurf/core/common/Timer.h)) in the appropriated places.
