@@ -1894,9 +1894,18 @@ class SmurfCommandMixin(SmurfBase):
         :func:`get_amplitude_scale_array` : Gets all channel amplitudes.
         :func:`set_amplitude_scale_channel` : Sets one channel.
         """
+        if val is None:
+            raise ValueError(
+                'set_amplitude_scale_array: amplitudes must be in [0, 15]; '
+                'got None')
+        val = np.array(val)
+        if np.any(val < 0) or np.any(val > 15) or not np.all(np.isfinite(val)):
+            raise ValueError(
+                'set_amplitude_scale_array: amplitudes must be in [0, 15]; '
+                f'got min={np.min(val)}, max={np.max(val)}')
         self._caput(
             self._cryo_root(band) + self._amplitude_scale_array_reg,
-            np.array(val).astype(np.uint32), **kwargs)
+            val.astype(np.uint32), **kwargs)
 
     def get_amplitude_scale_array(self, band, **kwargs):
         r"""Gets the tone amplitude for all channels in a band.
@@ -4726,6 +4735,9 @@ class SmurfCommandMixin(SmurfBase):
         :func:`get_amplitude_scale_channel` : Gets this channel's amplitude.
         :func:`set_amplitude_scale_array` : Sets all channels at once.
         """
+        if val is None or not (0 <= val <= 15):
+            raise ValueError(
+                f'set_amplitude_scale_channel: amplitude must be in [0, 15]; got {val}')
         self._caput(
             self._channel_root(band, channel) +
             self._amplitude_scale_channel_reg,
@@ -4911,11 +4923,15 @@ class SmurfCommandMixin(SmurfBase):
         ``att_uc`` field of the per-band block in the pysmurf
         configuration file and is applied during :func:`setup`.
         """
+        if val is None or not np.isfinite(val) or not (0 <= val <= 31):
+            raise ValueError(
+                f'set_att_uc: attenuator setting must be an integer in [0, 31]; '
+                f'got {val}')
         att = int(self.band_to_att(b))
         bay = self.band_to_bay(b)
         self._caput(
             self.att_root.format(bay) + self._uc_reg.format(att),
-            val, **kwargs)
+            int(val), **kwargs)
 
     @_skipifrfsoc
     def get_att_uc(self, b, **kwargs):
@@ -4984,11 +5000,15 @@ class SmurfCommandMixin(SmurfBase):
         ``att_dc`` field of the per-band block in the pysmurf
         configuration file and is applied during :func:`setup`.
         """
+        if val is None or not np.isfinite(val) or not (0 <= val <= 31):
+            raise ValueError(
+                f'set_att_dc: attenuator setting must be an integer in [0, 31]; '
+                f'got {val}')
         att = int(self.band_to_att(b))
         bay = self.band_to_bay(b)
         self._caput(
             self.att_root.format(bay) + self._dc_reg.format(att),
-            val, **kwargs)
+            int(val), **kwargs)
 
     @_skipifrfsoc
     def get_att_dc(self, b, **kwargs):
