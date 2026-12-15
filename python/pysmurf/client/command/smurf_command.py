@@ -1131,6 +1131,117 @@ class SmurfCommandMixin(SmurfBase):
             **kwargs)
 
     _run_serial_eta_scan_reg = 'runSerialEtaScan'
+    _serial_eta_scan_process = 'SerialEtaScan'
+    _use_new_serial_gradient_descent_reg = 'UseNewSerialGradientDescent'
+
+    def _run_cryo_process(self, band, trigger_reg, process, timeout,
+                          rise_timeout=3.0, restore_tones=True, **kwargs):
+        r"""Trigger one of the band's tuning processes and block until it has finished.
+
+        The processes (serial gradient descent, serial eta scan, serial find
+        freq) run in a thread on the server and signal through
+        ``etaScanInProgress``: 1 while running, 0 when done. Waiting for the
+        flag to be 0 is not enough on its own. A server that raises the flag
+        inside the process thread can still show the previous run's 0 when
+        the trigger returns, and a process that dies on an exception leaves
+        the flag stuck at 1 and the band's tones off.
+
+        So this waits for the process to be seen started (the flag at 1 or
+        ``Running`` True, whichever comes first), then for the flag to fall; a
+        process whose ``Running`` has gone False while the flag is still 1 is
+        dead, and one whose ``Message`` reports an error after the flag fell
+        failed. In both cases the flag is cleared, the band's tone amplitudes
+        are put back if ``restore_tones`` is set, and RuntimeError is raised.
+
+        A start that is never observed within ``rise_timeout`` is taken as a
+        process that finished before the first poll (a band with no tones
+        on). A trigger that did not start its process at all is not silent:
+        the command is a synchronous rogue call, so its exception reaches
+        this caller from ``_caput``.
+
+        Args
+        ----
+        band : int
+            The band.
+        trigger_reg : str
+            The run command, relative to the band's CryoChannels.
+        process : str
+            The pyrogue Process device the command starts, relative to the
+            band's CryoChannels; its ``Running`` and ``Message`` are read.
+        timeout : float
+            Seconds to wait for the process to finish.
+        rise_timeout : float, optional, default 3.0
+            Seconds to wait for the process to be seen started after the
+            trigger, and the grace given to its thread before a flag at 1
+            with ``Running`` False is taken as a dead process.
+        restore_tones : bool, optional, default True
+            Put the band's tone amplitudes back after a failure.
+        \**kwargs
+            Passed to the ``_caput`` of the trigger.
+        """
+        root = self._cryo_root(band)
+        flag_reg = root + self._eta_scan_in_progress_reg
+        running_reg = root + process + '.Running'
+        message_reg = root + process + '.Message'
+
+        if self._caget(flag_reg) == 1:
+            raise RuntimeError(
+                f"Band {band}: a tuning operation is already in progress "
+                f"({flag_reg} = 1). Clear it with "
+                f"S._caput('{flag_reg}', 0) if no process is running.")
+
+        amplitudes = self.get_amplitude_scale_array(band) if restore_tones else None
+
+        def fail(why):
+            message = self._caget(message_reg)
+            self._caput(flag_reg, 0)
+            if amplitudes is not None:
+                self.set_amplitude_scale_array(band, amplitudes)
+            raise RuntimeError(
+                f"Band {band}: {process} {why}. Server message: {message!r}. "
+                "Check the smurf server log.")
+
+        self._caput(root + trigger_reg, 1, **kwargs)
+        t0 = time.time()
+
+        # rise: the flag is up or the thread is running, or the process has
+        # already come and gone
+        risen = False
+        seen_running = False
+        while time.time() - t0 < rise_timeout:
+            if self._caget(flag_reg) == 1:
+                risen = True
+                break
+            if self._caget(running_reg):
+                risen = seen_running = True
+                break
+            time.sleep(0.01)
+
+        # fall. A server that raises the flag in the command does so a few
+        # ms before the thread sets Running, so Running False with the flag
+        # up means a dead process only once Running has been seen True, or
+        # once the thread has had rise_timeout to appear.
+        if risen:
+            while self._caget(flag_reg) == 1 or (seen_running and self._caget(running_reg)):
+                if time.time() - t0 > timeout:
+                    raise TimeoutError(
+                        f"Band {band}: {process} still running after {timeout} s.")
+                if self._caget(running_reg):
+                    seen_running = True
+                elif seen_running or time.time() - t0 > rise_timeout:
+                    # the thread is gone but the flag was up. It may have
+                    # finished between the two reads: only a flag still at 1
+                    # means it died
+                    if self._caget(flag_reg) == 1:
+                        fail("stopped without clearing etaScanInProgress")
+                time.sleep(0.05)
+
+        message = self._caget(message_reg)
+        if str(message).startswith("Stopped after error"):
+            fail("stopped after an error")
+
+        self.log(f"{process} on band {band} took {time.time() - t0:.1f} s",
+                 self.LOG_INFO)
 
     def run_serial_eta_scan(self, band, timeout=240, **kwargs):
         """
@@ -1144,19 +1255,27 @@ class SmurfCommandMixin(SmurfBase):
             The band to eta scan.
         timeout : float, optional, default 240
             The maximum amount of time to wait for the PV.
+
+        Raises
+        ------
+        RuntimeError
+            The scan was not started because one is already in progress,
+            or it died on the server; the band's tones are restored.
+        TimeoutError
+            The scan was still running after ``timeout`` seconds.
         """
 
         # need flux ramp off for this - enforce
         self.flux_ramp_off()
 
-        triggerPV = self._cryo_root(band) + self._run_serial_eta_scan_reg
-        monitorPV = self._cryo_root(band) + self._eta_scan_in_progress_reg
-
-        self._caput(triggerPV, 1, **kwargs)
-        self._wait_for(monitorPV, lambda x: x == 0, timeout=timeout)
+        self._run_cryo_process(band, self._run_serial_eta_scan_reg,
+                               self._serial_eta_scan_process, timeout,
+                               **kwargs)
 
 
     _run_serial_gradient_descent_reg = 'runSerialGradientDescent'
+    _serial_gradient_descent_processes = ('SerialGradientDescent',
+                                          'NewSerialGradientDescent')
 
     def run_serial_gradient_descent(self, band, timeout=240, **kwargs):
         """
@@ -1168,16 +1287,33 @@ class SmurfCommandMixin(SmurfBase):
             The band to run serial gradient descent on.
         timeout : float, optional, default 240
             The maximum amount of time to wait for the PV.
+
+        Raises
+        ------
+        RuntimeError
+            The descent was not started because a tuning operation is
+            already in progress, or it died on the server (for instance
+            on a tone driven out of the band's frequency range); the
+            band's tones are restored.
+        TimeoutError
+            The descent was still running after ``timeout`` seconds.
         """
 
         # need flux ramp off for this - enforce
         self.flux_ramp_off()
 
-        triggerPV = self._cryo_root(band) + self._run_serial_gradient_descent_reg
-        monitorPV = self._cryo_root(band) + self._eta_scan_in_progress_reg
-
-        self._caput(triggerPV, 1, **kwargs)
-        self._wait_for(monitorPV, lambda x: x == 0, timeout=timeout)
+        # the selector arrived in cryo-det v2.3.0; a server without it has
+        # only the original descent
+        try:
+            use_new = self._caget(
+                self._cryo_root(band) + self._use_new_serial_gradient_descent_reg)
+        except ValueError as e:
+            if 'Invalid node' not in str(e):
+                raise
+            use_new = False
+        process = self._serial_gradient_descent_processes[1 if use_new else 0]
+        self._run_cryo_process(band, self._run_serial_gradient_descent_reg,
+                               process, timeout, **kwargs)
 
 
     _sel_ext_ref_reg = "SelExtRef"
@@ -1718,7 +1854,9 @@ class SmurfCommandMixin(SmurfBase):
 
     _run_serial_find_freq_reg = 'runSerialFindFreq'
 
-    def set_run_serial_find_freq(self, band, val, **kwargs):
+    _serial_find_freq_process = 'SerialFindFreq'
+
+    def set_run_serial_find_freq(self, band, val, timeout=600, **kwargs):
         r"""Triggers the serial find-freq scan across all channels.
 
         Starts the rogue SerialFindFreq process, which sweeps each
@@ -1735,7 +1873,9 @@ class SmurfCommandMixin(SmurfBase):
         band : int
             Which band.
         val : int
-            Set to 1 to start the scan.
+            Set to 1 to start the scan; anything else does nothing.
+        timeout : float, optional, default 600
+            The maximum amount of time to wait for the scan.
         \**kwargs
             Arbitrary keyword arguments.  Passed directly to the
             `_caput` call.
@@ -1746,13 +1886,23 @@ class SmurfCommandMixin(SmurfBase):
         :func:`set_eta_scan_amplitude` : Set tone power before calling this.
         :func:`get_eta_scan_results_real` : Read back real results.
         :func:`get_eta_scan_results_imag` : Read back imaginary results.
-        """
-        self._caput(
-            self._cryo_root(band) + self._run_serial_find_freq_reg,
-            val, **kwargs)
 
-        monitorPV = self._cryo_root(band) + self._eta_scan_in_progress_reg
-        self._wait_for(monitorPV, lambda x: x == 0)
+        Raises
+        ------
+        RuntimeError
+            The scan was not started because a tuning operation is
+            already in progress, or it died on the server.
+        TimeoutError
+            The scan was still running after ``timeout`` seconds.
+        """
+        if not val:
+            return
+
+        # the sweep ends with every tone off by design; the caller
+        # restores its own tones, so a failure does not either
+        self._run_cryo_process(band, self._run_serial_find_freq_reg,
+                               self._serial_find_freq_process, timeout,
+                               restore_tones=False, **kwargs)
         self.log('serial find freq complete', self.LOG_USER)
 
     _run_eta_scan_reg = 'runEtaScan'
