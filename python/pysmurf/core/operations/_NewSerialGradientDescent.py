@@ -8,7 +8,8 @@
 # Description:
 #    From cryo-det, where it lived at
 #    firmware/python/CryoDet/DspCoreLib/CryoDetCmbHcd/_NewSerialGradientDescent.py up to
-#    release MicrowaveMuxBpEthGen2_v2.6.0 (commit e86e81bb). The class body
+#    release MicrowaveMuxBpEthGen2_v2.7.0 (last changed at commit e86e81bb,
+#    v2.6.0). The class body
 #    below is identical to that file's; only this header and the comment above
 #    __all__ differ. Keep it so while firmware packages that still define the
 #    operations are in use: the two copies can then be compared line for line.

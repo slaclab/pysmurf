@@ -9,7 +9,7 @@
 #    Mark this directory as python package directory.
 #
 #    The resonator-tuning operations, which the cryo-det firmware repository
-#    defined up to its release v2.6.0. See _CryoOperations.py.
+#    defined up to its release v2.7.0. See _CryoOperations.py.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
