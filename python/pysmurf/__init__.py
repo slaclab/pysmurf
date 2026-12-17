@@ -52,3 +52,4 @@ APPLICATION = 'pysmurf'
 # cryogenic amplifiers' gates, through the cryostat card, pysmurf.amplifiers.
 from pysmurf import amplifiers, bias  # noqa: E402,F401
 from pysmurf._setup import setup  # noqa: E402,F401
+from pysmurf._status import Status, status  # noqa: E402,F401

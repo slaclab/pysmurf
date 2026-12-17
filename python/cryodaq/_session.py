@@ -759,6 +759,23 @@ class Session:
         """
         return platform.indices(self.pmap, self._has, scope, **fixed)
 
+    def expand(self, pattern: str) -> Tuple[str, ...]:
+        """A name pattern filled with the indices this tree has.
+
+        Parameters
+        ----------
+        pattern : str
+            e.g. ``bay[*].dac[*].temperature``; a pattern with no scope
+            expands to itself.
+
+        Returns
+        -------
+        tuple of str
+            Concrete names, empty when a scope in the pattern has no indices
+            here. What the map claims, not what resolves: see ``validate``.
+        """
+        return tuple(platform.expand(self.pmap, self._has, pattern))
+
     def _candidates(self, sample: Sequence[str] = ()) -> Iterator[str]:
         """Every name the map offers this tree, indices filled in from the tree.
 

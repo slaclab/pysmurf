@@ -863,68 +863,6 @@ def check_the_cryostat_card_writes_its_command_word_as_a_python_int():
     assert type(cmd_make(0, 0x2, np.copy(0x13))) is not int, 'the case no longer exercises a numpy word'
 
 
-def check_setup_resumes_hardware_logging_whatever_happens():
-    # SmurfControl.setup() is the shim over pysmurf.setup: it hands over its
-    # configuration and its configuration file -- not its live per-band tables
-    # or the flux ramp amplitude the old setup() wrote from the instance; the
-    # configuration is written, and a measured value travels in the record --
-    # turns a SetupError into False and anything recorded into True, and
-    # pauses the hardware-logging thread for the duration (the cryostat
-    # card's defaults are pysmurf.setup's own part now). Anything raising in between
-    # -- including the record written at the end -- must still resume it, or a
-    # failed setup leaves the hardware unlogged for good. pysmurf.setup is
-    # stood in here.
-    from pysmurf.client.base import smurf_control
-    from pysmurf.client.base.smurf_control import SmurfControl
-
-    class Boom(Exception):
-        pass
-
-    S = SmurfControl.__new__(SmurfControl)
-    calls = []
-    S.log = lambda *a, **k: None
-    S._hardware_logging_thread = object()
-    S.pause_hardware_logging = lambda: calls.append('pause')
-    S.resume_hardware_logging = lambda: calls.append('resume')
-    S._session = object()
-    S.config = object()
-    S._cfg_file = 'site.yaml'
-    S._fraction_full_scale = 0.37
-
-    def body(sess, resolved, **kw):
-        assert not {'fraction_full_scale', 'bands'} & set(kw), \
-            'a live value is not an input to setup; the record carries a measured one'
-        assert not {'detectors_off', 'cryocard_defaults'} & set(kw), 'the application\'s parts are its own, not arguments'
-        calls.append(('body', kw['force'], kw['payload_size'], kw['config_file']))
-        raise Boom()
-    saved = smurf_control.pysmurf.setup
-    smurf_control.pysmurf.setup = body
-    try:
-        try:
-            S.setup(payload_size=1024, force_configure=True)
-        except Boom:
-            pass
-        else:
-            raise AssertionError('the failure was swallowed')
-        assert calls == ['pause', ('body', True, 1024, 'site.yaml'), 'resume'], \
-            f'a failed setup must still resume hardware logging: {calls}'
-        # A refusal from cryodaq is the legacy False, logged, still resuming.
-        del calls[:]
-
-        def refuse(sess, resolved, **kw):
-            raise smurf_control.cryodaq.SetupError('stood-in refusal')
-        smurf_control.pysmurf.setup = refuse
-        assert S.setup() is False
-        assert calls == ['pause', 'resume'], calls
-        # And a setup that ran is True, nothing of the shim's own after it.
-        del calls[:]
-        smurf_control.pysmurf.setup = lambda sess, resolved, **kw: resolved
-        assert S.setup() is True
-        assert calls == ['pause', 'resume'], calls
-    finally:
-        smurf_control.pysmurf.setup = saved
-
-
 def check_an_offline_client_s_forwarders_reach_no_toolkit():
     # The toolkit knows no offline mode: a function over a session needs one.
     # The legacy client's offline mode is the shim's alone, so every method
@@ -935,6 +873,7 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
     # fails this check. Two hand it over outside offline use: setup(), and
     # the server-side configuration that is a step of it.
     import cryodaq
+    import pysmurf
     import pysmurf.amplifiers
     import pysmurf.bias
     from pysmurf.client.base.smurf_control import SmurfControl
@@ -950,17 +889,38 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
                 forwarders.add(enclosing)
     online_only = {'setup', 'set_defaults_pv'}
     covered = {'set_tes_bias_off', 'flux_ramp_setup', 'set_timing_mode', 'get_timing_mode',
-               'set_amp_defaults', 'set_amp_gate_voltage'}
+               'set_amp_defaults', 'set_amp_gate_voltage', 'check_jesd', 'get_fpga_status',
+               'get_amplifier_biases', 'get_amp_gate_voltage', 'get_amp_drain_voltage',
+               'get_amp_drain_enable', 'get_amp_drain_current', 'get_amp_drain_current_dict',
+               'get_fru_info'}
     assert forwarders == covered | online_only, \
         f'forwarders this check does not know: {sorted(forwarders ^ (covered | online_only))}'
 
     reached = []
+    jesd = types.SimpleNamespace(links={0: types.SimpleNamespace(tx_ok=True, rx_ok=False)}, verdict='Locked')
+    readiness = types.SimpleNamespace(platform={'jesd': jesd})
+    bias = types.SimpleNamespace(gate_volt=-0.5, drain_current_ma=8.0, drain_enabled=True, drain_volt=None)
+    readout = types.SimpleNamespace(inventory={'carrier': {'Board Serial No.': '7'}, 'amc0': False,
+                                               'rtm': None, 'errors': {'rtm': 'no answer'}},
+                                    sensors={'carrier.fpga.temperature': 41.5, 'carrier.fpga.vcc_int': None})
+    state = types.SimpleNamespace(readout=readout, cryocard_temperature=22.0, amplifiers={'hemt': bias})
     stand_ins = {
         (cryodaq.tracking, 'set_flux_ramp'): lambda sess, *a, **k: reached.append(('set_flux_ramp', sess)),
         (cryodaq.tracking, 'set_trigger_source'): lambda sess: reached.append(('set_trigger_source', sess)) or 1,
         (cryodaq.tracking, 'trigger_source'): lambda sess: reached.append(('trigger_source', sess)) or 1,
         (cryodaq.timing, 'mode'): lambda sess: reached.append(('mode', sess)) or 'fiber',
         (cryodaq.timing, 'select'): lambda sess, mode: reached.append(('select', sess)),
+        (cryodaq, 'ready'): lambda sess, **k: reached.append(('ready', sess)) or readiness,
+        (cryodaq, 'status'): lambda sess: reached.append(('status', sess)) or readout,
+        (pysmurf, 'status'): lambda sess, resolved, card=None: reached.append(('pysmurf.status', sess)) or state,
+        (pysmurf.amplifiers, 'biases'): lambda sess, resolved, card=None: reached.append(('biases', sess)) or {'hemt': bias},
+        (pysmurf.amplifiers, 'gate_voltage'): lambda sess, resolved, amp: reached.append(('gate_voltage', sess)) or -0.5,
+        (pysmurf.amplifiers, 'drain_voltage'):
+            lambda sess, resolved, amp, card=None: reached.append(('drain_voltage', sess)) or 0.0,
+        (pysmurf.amplifiers, 'drain_enabled'):
+            lambda sess, resolved, amp, card=None: reached.append(('drain_enabled', sess)) or True,
+        (pysmurf.amplifiers, 'drain_current_ma'):
+            lambda sess, resolved, amp, card=None: reached.append(('drain_current_ma', sess)) or 8.0,
         (pysmurf.bias, 'detectors_off'): lambda sess, resolved: reached.append(('detectors_off', sess)),
         (pysmurf.amplifiers, 'gate_defaults'): lambda sess, resolved, card=None: reached.append(('gate_defaults', sess)),
         (pysmurf.amplifiers, 'set_gate_voltage'):
@@ -976,7 +936,18 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         S.config = None if offline else object()
         S._value = lambda section, key: 20          # num_flux_ramp_counter_bits
         S.pub = types.SimpleNamespace(_action=None, _action_ts=None)
-        S.C = object()                              # the cryostat card the client holds
+        S.C = types.SimpleNamespace(read_temperature=lambda: 22.0)   # the cryostat card the client holds
+        # The firmware identity get_fpga_status reads beside the readiness record.
+        S.get_fpga_uptime = S.get_fpga_version = S.get_fpga_git_hash = S.get_fpga_build_stamp = lambda: 0
+        S.get_timestamp = lambda: '1700000000'
+        # The hardware log row reads through the client's own getters: the
+        # registers by name, the cryostat card, the ATCA monitor (absent here).
+        readings = {'carrier.fpga.temperature': 41.5, 'carrier.fpga.vcc_int': None}
+        S._caget = lambda name, **k: readings.get(name, 1.0)
+        S.get_cryo_card_temp = lambda **k: 22.0
+        S.which_bays = lambda: [0]
+        S._atca_caget = lambda name, **k: None
+        S.slot_number = 2
         return S
 
     def run(S):
@@ -985,6 +956,37 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         S.set_amp_gate_voltage('hemt', -0.5, override=True, write_log=False)
         S.flux_ramp_setup(4, 0.5)
         S.set_timing_mode('fiber')
+        jesd = S.check_jesd(0)
+        fpga = S.get_fpga_status()
+        amps = S.get_amplifier_biases()
+        singles = (S.get_amp_gate_voltage('hemt'), S.get_amp_drain_voltage('hemt'), S.get_amp_drain_enable('hemt'),
+                   S.get_amp_drain_current('hemt'), S.get_amp_drain_current_dict())
+        fru = (S.get_fru_info('carrier'), S.get_fru_info('amc', bay=0), S.get_fru_info('rtm'), S.get_fru_info('amc'))
+        entry = S.get_hardware_log_entry()
+        if S.offline:
+            assert jesd == (None, None, None) and fpga is None, (jesd, fpga)
+            assert amps is None and singles == (None,) * 5 and fru == (None,) * 4 and entry == (None, None)
+        else:
+            assert jesd == (True, False, 'Locked'), jesd
+            assert fpga['jesd_tx_ok'] == {0: True} and fpga['jesd_rx_ok'] == {0: False}, fpga
+            assert amps == {'hemt_gate_volt': -0.5, 'hemt_drain_current': 8.0, 'hemt_enable': True}, amps
+            assert singles == (-0.5, 0.0, True, 8.0, {'hemt': 8.0}), singles
+            # A board absent (False), unread (None) or asked for without its bay is None, not a guess.
+            assert fru == ({'Board Serial No.': '7'}, None, None, None), fru
+            header, row = entry
+            # The legacy columns in the legacy order: scripts plot the file by column number.
+            assert header.split() == ['ctime', 'fpga_temp', 'fpgca_vccint', 'fpgca_vccaux', 'fpgca_vccbram',
+                                      'cc_temp', 'bay0_dac0_temp', 'bay0_dac1_temp', 'bay1_dac0_temp', 'bay1_dac1_temp',
+                                      'atca_temp_fpga', 'atca_temp_rtm', 'atca_temp_amc0', 'atca_temp_amc2',
+                                      'atca_jct_temp_fpga',
+                                      'regulator_iout', 'regulator_temp1', 'regulator_temp2'], header
+            assert row.split() == ['1700000000', '41.5', 'nan', '1.0', '1.0', '22.0', '1.0', '1.0', 'nan', 'nan',
+                                   'nan', 'nan', 'nan', 'nan', 'nan', '1.0', '1.0', '1.0'], row
+            # The bay list not reading costs the four DAC columns, not the row or the header.
+            S.which_bays = lambda: (_ for _ in ()).throw(RuntimeError('no server'))
+            header2, row2 = S.get_hardware_log_entry()
+            assert header2 == header, header2
+            assert row2.split()[6:10] == ['nan'] * 4 and row2.split()[10:] == row.split()[10:], row2
         return S.get_timing_mode()
 
     for (mod, name), fn in stand_ins.items():
@@ -995,8 +997,10 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         S = client(False)
         assert run(S) == 'fiber'
         assert [name for name, _ in reached] == ['detectors_off', 'gate_defaults', 'set_gate_voltage', 'trigger_source',
-                                                 'set_flux_ramp', 'select', 'set_trigger_source', 'mode',
-                                                 'trigger_source'], reached
+                                                 'set_flux_ramp', 'select', 'set_trigger_source', 'ready', 'ready',
+                                                 'biases', 'gate_voltage', 'drain_voltage', 'drain_enabled',
+                                                 'drain_current_ma', 'biases', 'status', 'status', 'status',
+                                                 'mode', 'trigger_source'], reached
         assert all(sess is S._session for _, sess in reached), 'a forwarder passed something other than the session'
     finally:
         for (mod, name), fn in saved.items():

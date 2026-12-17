@@ -41,6 +41,7 @@
 #-----------------------------------------------------------------------------
 
 import functools
+import importlib
 import re
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple)
@@ -49,7 +50,7 @@ from cryodaq._errors import ConnectError, UnresolvedName
 from cryodaq.platform import _umux, amc, rfmc, rfsoc
 
 __all__ = ['PlatformMap', 'MAPS', 'identify', 'from_stamp', 'by_name', 'bring_up_for', 'bring_up_by_name',
-           'tag_of', 'parse', 'expand', 'indices', 'witness_names', 'VALUE', 'COMMAND',
+           'tag_of', 'parse', 'expand', 'indices', 'witness_names', 'health_of', 'VALUE', 'COMMAND',
            'PROCESS', 'DEVICE', 'KINDS', 'MAX_SCOPE_INDEX', 'ROOT_PATH', 'STATUS_DEVICE_PATH']
 
 # What kind of node a name reaches: a value is read and written, a command is
@@ -171,6 +172,8 @@ class PlatformMap:
         not distinguish them, since a name resolves the same way from either.
     witness : tuple of str
         Name patterns worth reading back to record how a system was left.
+    sensors : tuple of str
+        Name patterns of the readout's sensors, what a status read reads.
     scopes : mapping
         Scope name to ``(path templates that prove an index, parent scopes)``.
     module : str
@@ -198,6 +201,7 @@ class PlatformMap:
     registers: Mapping[str, Tuple[str, str]]
     witness: Tuple[str, ...]
     scopes: Mapping[str, Tuple[Tuple[str, ...], Tuple[str, ...]]]
+    sensors: Tuple[str, ...] = ()
     module: str = ''
     tag_path: str = ''
     package_config_dir: str = ''
@@ -257,7 +261,7 @@ def _from_module(module: Any) -> PlatformMap:
     """Build the map a platform module declares as data."""
     return PlatformMap(name=module.NAME, tags=tuple(module.TAGS),
                        registers={**module.REGISTERS, **module.LEGACY},
-                       witness=tuple(module.WITNESS),
+                       witness=tuple(module.WITNESS), sensors=tuple(module.SENSORS),
                        scopes=dict(module.SCOPES), module=module.__name__,
                        tag_path=module.CARRIER.BUILD_STAMP,
                        package_config_dir=module.PACKAGE_CONFIG_DIR,
@@ -523,3 +527,17 @@ def witness_names(pmap: PlatformMap, has: Callable[[str], bool]) -> Tuple[str, .
     for pattern in pmap.witness:
         names.extend(expand(pmap, has, pattern))
     return tuple(names)
+
+
+def health_of(pmap: PlatformMap) -> Callable[..., Mapping[str, Any]]:
+    """The reader of the platform's own readiness facts.
+
+    Found by convention beside the map, as a server finds the platform's
+    support code: module ``<map module>.health``, its ``read(sess, *, check)``,
+    which returns the facts by name, each a record with an
+    ``ok``. The converter serial links are the AMC carrier's, a frozen RF-ADC
+    calibration the RFMC's; a platform with none declares an empty reader.
+    What is platform-specific about being up is therefore the platform's to
+    say, and the generic record folds it in without naming it.
+    """
+    return importlib.import_module(f'{pmap.module}.health').read

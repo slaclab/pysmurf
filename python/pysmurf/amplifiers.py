@@ -15,6 +15,8 @@
 #    the card's HEMT gate DAC or to the RTM slow DAC the configuration names.
 #    pysmurf.setup biases every gate to its configured default once the
 #    readout is set up, on the platforms whose map has the card's mailbox.
+#    The read side -- each amplifier's gate voltage, drain current, supply
+#    state and (C04) drain voltage -- is read back the same way.
 #-----------------------------------------------------------------------------
 # This file is part of the smurf software platform. It is subject to
 # the license terms in the LICENSE.txt file found in the top-level directory
@@ -24,7 +26,8 @@
 # copied, modified, propagated, or distributed except according to the terms
 # contained in the LICENSE.txt file.
 #-----------------------------------------------------------------------------
-"""Bias the cryogenic RF amplifiers' gates through the cryostat card."""
+"""Bias the cryogenic RF amplifiers' gates through the cryostat card, and read their biases back."""
+from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import cryodaq
@@ -32,7 +35,8 @@ from cryodaq import config
 from pysmurf.cryocard import CryoCard
 
 __all__ = ['gate_defaults', 'set_gate_voltage', 'amplifiers_of', 'card_of', 'cryocard_present',
-           'C02_AMPLIFIERS', 'C04_AMPLIFIERS', 'DAC_BITS']
+           'biases', 'Bias', 'gate_voltage', 'drain_enabled', 'drain_current_ma', 'drain_voltage',
+           'C02_AMPLIFIERS', 'C04_AMPLIFIERS', 'DAC_BITS', 'SLOW_DAC_BIT_TO_VOLT']
 
 # The name whose presence in a platform map says the platform has the card's mailbox.
 _CARD_MAILBOX = 'rtm.cryocard.write'
@@ -44,6 +48,8 @@ C02_MAJORS = (1, 10)
 #: The RTM's DACs (AD5790) take 20-bit two's-complement values; there are 32 slow DACs, numbered from 1.
 DAC_BITS = 20
 SLOW_DACS = 32
+#: Volts per bit of a slow DAC: its range is +-10 V over the 20-bit word.
+SLOW_DAC_BIT_TO_VOLT = 2 * 10.0 / 2 ** DAC_BITS
 # The control word that enables the card's HEMT gate DAC.
 GATE_DAC_ENABLED = 0x2
 
@@ -188,14 +194,22 @@ def _write_gate(sess: Any, resolved: config.Resolved, amp: str, voltage: float, 
         dac, bit_to_volt = section['dac_num_50k'], section['bit_to_V_50k']
     else:
         dac, bit_to_volt = section[amp]['gate_dac_num'], section[amp]['gate_bit_to_volt']
-    if not 1 <= int(dac) <= SLOW_DACS:
-        # An index of -1 would write the whole array, the detector biases with it.
-        raise ValueError(f"{amp}: slow DAC {dac!r} is not one of 1..{SLOW_DACS}")
+    index = _slow_dac_index(amp, dac)
     bits = _dac_units(sess, amp, voltage, bit_to_volt)
     log.log(cryodaq.LOG_USER, "Setting %s gate to %d DAC units via DAC %d for %g V", amp, bits, dac, voltage)
-    # The configuration numbers the DACs from 1, the register from 0.
-    sess.set('rtm.slow_dac.data_array', bits, index=dac - 1)
+    sess.set('rtm.slow_dac.data_array', bits, index=index)
     return bits
+
+
+def _slow_dac_index(amp: str, dac: Any) -> int:
+    """The register index of configured slow DAC ``dac`` (numbered from 1), refused outside 1..32.
+
+    An index of -1 would reach the whole array, the detector biases with it.
+    """
+    if not 1 <= int(dac) <= SLOW_DACS:
+        raise ValueError(f"{amp}: slow DAC {dac!r} is not one of 1..{SLOW_DACS}")
+    # The configuration numbers the DACs from 1, the register from 0.
+    return int(dac) - 1
 
 
 def _dac_units(sess: Any, amp: str, voltage: float, bit_to_volt: float) -> int:
@@ -213,3 +227,190 @@ def _dac_units(sess: Any, amp: str, voltage: float, bit_to_volt: float) -> int:
         sess.log.log(cryodaq.LOG_ERROR, "%s gate voltage %g V overflows the DAC; set to its minimum", amp, voltage)
         return low
     return bits
+
+
+# ---------------------------------------------------------------------------
+# the read side
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Bias:
+    """One amplifier's bias as read: gate voltage, drain current, whether its supply is on, and on a C04 its drain voltage."""
+
+    gate_volt: float
+    drain_current_ma: float
+    drain_enabled: bool
+    drain_volt: Optional[float] = None
+
+    def __str__(self) -> str:
+        drain = '' if self.drain_volt is None else f", drain {self.drain_volt:.3f} V"
+        return (f"gate {self.gate_volt:.3f} V, drain {self.drain_current_ma:.2f} mA{drain}, "
+                f"supply {'on' if self.drain_enabled else 'off'}")
+
+
+def biases(sess: Any, resolved: config.Resolved, card: Optional[CryoCard] = None) -> Dict[str, Bias]:
+    """Read every amplifier's bias through the cryostat card.
+
+    The card's revision, from its firmware version, says which amplifiers
+    there are; each one's gate voltage, drain current and supply state are
+    read, and on a C04 its drain voltage too.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration, for its ``amplifier`` section (the conversions).
+    card : CryoCard, optional
+        The card, if the caller holds one; by default reached through the
+        session's RTM mailbox.
+
+    Returns
+    -------
+    dict
+        Amplifier to :class:`Bias`, in the card's order.
+
+    Raises
+    ------
+    ValueError
+        A card revision this does not know.
+    RuntimeError
+        The card did not answer.
+    """
+    card = card_of(sess) if card is None else card
+    major = card.get_fw_version()[0]
+    if major not in C02_MAJORS and major != 4:
+        raise ValueError(f"Cryostat card firmware major version {major} is not a revision this knows "
+                         "(1 or 10 for a C02, 4 for a C04)")
+    enables = card.read_ps_en()
+    section = resolved.values['amplifier']
+    return {amp: Bias(gate_volt=gate_voltage(sess, resolved, amp),
+                      drain_current_ma=drain_current_ma(sess, resolved, amp, card=card),
+                      drain_enabled=bool(enables & section[amp]['power_bitmask']),
+                      drain_volt=drain_voltage(sess, resolved, amp, card=card) if major == 4 else None)
+            for amp in amplifiers_of(major)}
+
+
+def gate_voltage(sess: Any, resolved: config.Resolved, amp: str) -> float:
+    """The gate voltage ``amp`` is biased at, from the DAC its gate is on and the configured volts per bit.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration, for its ``amplifier`` section.
+    amp : str
+        The amplifier: ``hemt`` or ``50k`` on a C02 card, ``hemt1``,
+        ``hemt2``, ``50k1`` or ``50k2`` on a C04.
+
+    Returns
+    -------
+    float
+        Volts.
+
+    Raises
+    ------
+    KeyError
+        An amplifier the configuration has no block for.
+    ValueError
+        A configured slow DAC outside 1..32.
+    """
+    section = resolved.values['amplifier']
+    if amp in ('hemt', 'hemt1'):
+        bit_to_volt = section['bit_to_V_hemt'] if amp == 'hemt' else section['hemt1']['gate_bit_to_volt']
+        return bit_to_volt * sess.get('rtm.amp_gate_dac.data_array')
+    if amp == '50k':
+        dac, bit_to_volt = section['dac_num_50k'], section['bit_to_V_50k']
+    else:
+        dac, bit_to_volt = section[amp]['gate_dac_num'], section[amp]['gate_bit_to_volt']
+    return bit_to_volt * sess.get('rtm.slow_dac.data_array', index=_slow_dac_index(amp, dac))
+
+
+def drain_enabled(sess: Any, resolved: config.Resolved, amp: str, card: Optional[CryoCard] = None) -> bool:
+    """Whether ``amp``'s drain supply is on: its bit in the card's power-supply enables.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration, for the amplifier's ``power_bitmask``.
+    amp : str
+        The amplifier.
+    card : CryoCard, optional
+        The card, if the caller holds one.
+
+    Returns
+    -------
+    bool
+    """
+    card = card_of(sess) if card is None else card
+    return bool(card.read_ps_en() & resolved.values['amplifier'][amp]['power_bitmask'])
+
+
+def drain_current_ma(sess: Any, resolved: config.Resolved, amp: str, card: Optional[CryoCard] = None) -> float:
+    """``amp``'s drain current in mA, from the card's reading of its sense resistor.
+
+    The card's PIC reads the voltage across the amplifier's series resistor
+    through an op-amp; the current is that voltage over the gain and the
+    resistor, less the configured offset.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration, for the amplifier's PIC address, op-amp gain,
+        series resistor and offset.
+    amp : str
+        The amplifier.
+    card : CryoCard, optional
+        The card, if the caller holds one.
+
+    Returns
+    -------
+    float
+        Milliamps.
+    """
+    card = card_of(sess) if card is None else card
+    section = resolved.values['amplifier']
+    if amp == 'hemt':
+        resistor, offset = section['hemt_Vd_series_resistor'], section['hemt_Id_offset']
+    elif amp == '50k':
+        resistor, offset = section['50K_amp_Vd_series_resistor'], section['50k_Id_offset']
+    else:
+        resistor, offset = section[amp]['drain_resistor'], section[amp]['drain_offset']
+    volt = card.get_volt(section[amp]['drain_pic_address'])
+    return 1000 * 2 * (volt / section[amp]['drain_opamp_gain']) / resistor - offset
+
+
+def drain_voltage(sess: Any, resolved: config.Resolved, amp: str, card: Optional[CryoCard] = None) -> float:
+    """``amp``'s drain voltage, from the slow DAC that sets it and the configured conversion (a C04's).
+
+    Zero when its supply is off, with a note in the log: the DAC's word says
+    nothing about a drain that is not powered.
+
+    Parameters
+    ----------
+    sess : Session
+        The system.
+    resolved : Resolved
+        The configuration, for the amplifier's drain DAC and conversion.
+    amp : str
+        The amplifier: ``hemt1``, ``hemt2``, ``50k1`` or ``50k2``.
+    card : CryoCard, optional
+        The card, if the caller holds one.
+
+    Returns
+    -------
+    float
+        Volts.
+    """
+    section = resolved.values['amplifier']
+    if not drain_enabled(sess, resolved, amp, card=card):
+        sess.log.log(cryodaq.LOG_USER, "The power supply for amplifier %s is off; its drain voltage is 0.", amp)
+        return 0.0
+    index = _slow_dac_index(amp, section[amp]['drain_dac_num'])
+    dac_volt = SLOW_DAC_BIT_TO_VOLT * sess.get('rtm.slow_dac.data_array', index=index)
+    return section[amp]['drain_conversion_m'] * dac_volt + section[amp]['drain_conversion_b']

@@ -296,3 +296,11 @@ WITNESS = _umux.WITNESS + (
     'bay[*].attenuator[*].uc',
     'bay[*].attenuator[*].dc',
 )
+
+# The sensors this carrier has beside the FPGA's: its regulator's current and
+# temperatures, and the temperature of each DAC on the converter boards in its bays.
+SENSORS = _umux.SENSORS + (
+    'carrier.regulator.current',
+    'carrier.regulator.temperature[*]',
+    'bay[*].dac[*].temperature',
+)

@@ -28,6 +28,11 @@ setup
 .. automodule:: pysmurf._setup
     :members: setup
 
+status
+------
+.. automodule:: pysmurf._status
+    :members: status, Status
+
 cryocard
 --------
 .. automodule:: pysmurf.cryocard

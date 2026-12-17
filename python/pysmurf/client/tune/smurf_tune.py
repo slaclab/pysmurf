@@ -5043,62 +5043,6 @@ class SmurfTuneMixin(SmurfBase):
         return mod_median
 
 
-    def dump_state(self, output_file=None, return_screen=False):
-        """
-        Dump the current tuning info to config file and write to disk
-
-        Args
-        ----
-        output_file : str or None, optional, default None
-            Path to output file location. Defaults to the config file
-            status dir and timestamp
-        return_screen : bool, optional, default False
-            Whether to also return the contents of the config file in
-            addition to writing to file.
-        """
-
-        # get the HEMT info because why not
-        self.add_output('hemt_status', self.get_amplifier_biases())
-
-        # get jesd status for good measure
-        for bay in self.bays:
-            self.add_output('jesd_status bay ' + str(bay), self.check_jesd(bay))
-
-        # get TES bias info
-        self.add_output('tes_biases', list(self.get_tes_bias_bipolar_array()))
-
-        # get flux ramp info
-        self.add_output('flux_ramp_rate', self.get_flux_ramp_freq())
-        self.add_output('flux_ramp_amplitude', self.get_fraction_full_scale()) # this doesn't exist yet
-
-        # initialize band outputs
-        self.add_output('band_outputs', {})
-
-        # there is probably a better way to do this
-        for band in self._bands:
-            band_outputs = {} # Python copying is weird so this is easier
-            band_outputs[band] = {}
-            band_outputs[band]['amplitudes'] = list(self.get_amplitude_scale_array(band).astype(float))
-            band_outputs[band]['freqs'] = list(self.get_center_frequency_array(band))
-            band_outputs[band]['eta_mag'] = list(self.get_eta_mag_array(band))
-            # 'eta_phase' is degrees everywhere it is consumed; the array
-            # getter returns radians
-            band_outputs[band]['eta_phase'] = list(
-                np.rad2deg(self.get_eta_phase_array(band)))
-        self.add_output('band_outputs', band_outputs)
-
-        # dump to file
-        if output_file is None:
-            filename = self.get_timestamp() + '_status.cfg'
-            status_dir = self.status_dir
-            output_file = os.path.join(status_dir, filename)
-
-        self.log(f'Dumping status to file:{output_file}')
-        self.write_output(output_file)
-
-        if return_screen:
-            return {'config': self.config.to_dict(), 'outputs': self._outputs}
-
     @set_action()
     def fake_resonance_dict(self, freqs, save_sweeps=False):
         """

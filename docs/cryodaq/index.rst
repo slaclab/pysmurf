@@ -56,6 +56,44 @@ What is not every readout's is not in it: the tracking modality applies its own
               OPTIONAL_BAND_KEYS
     :undoc-members:
 
+Is it up
+--------
+
+``ready`` reads whether the system is up into one record: configured and not
+configuring, the timing mode and whether the flux ramp is triggered as it calls
+for, and the platform's own facts by name -- the AMC carrier's converter serial
+links and the firmware's verdict on them, the RFMC carrier's frozen RF-ADC
+calibration -- read by the platform's ``health`` module beside its map. It
+refuses nothing: what a platform does not have is not in its record, and the
+record's ``ok`` counts only what was measured.
+
+.. automodule:: cryodaq._ready
+    :members: ready, Readiness
+    :undoc-members:
+
+.. automodule:: cryodaq.platform.amc.health
+    :members: Jesd, JesdLink
+    :undoc-members:
+
+.. automodule:: cryodaq.platform.rfmc.health
+    :members: AdcCalibration
+    :undoc-members:
+
+What is in the crate
+--------------------
+
+``status`` reads what the system is and how it is doing: the server's identity
+as the session read it at connect, the crate inventory the launcher read through
+the shelf manager and the server published, and the readout's own sensors --
+FPGA temperature and supplies, the carrier's regulator, the converter boards'
+DACs -- for the sensors the platform's map names (its ``SENSORS``). The server publishes and the
+client reads, so nothing is run on the client's host and the answer is the same
+from every client.
+
+.. automodule:: cryodaq._status
+    :members: status, Status, sensor_names
+    :undoc-members:
+
 tracking
 --------
 
@@ -133,7 +171,7 @@ This is the firmware/software boundary: a register path lives here or nowhere.
 
 .. automodule:: cryodaq.platform
     :members: identify, from_stamp, by_name, PlatformMap, MAPS, KINDS,
-              indices, expand, tag_of, witness_names
+              indices, expand, tag_of, witness_names, health_of
     :undoc-members:
 
 Writing a platform map
@@ -146,7 +184,9 @@ two platforms. Each is one package under ``cryodaq/platform/`` with two halves:
 listed in ``MAPS`` and turned into a :class:`PlatformMap` by the package -- and
 ``<name>/support.py``, the platform's support code in the board-support sense --
 its devices instantiated and its initialisation sequence, in rogue -- which only
-a server imports. The map module declares:
+a server imports. A third module, ``<name>/health.py``, is the client's: what
+this platform adds to whether a system is up, read through a session. The map
+module declares:
 
 ``NAME``
     The platform's short name (``umux-amc``), what ``--platform`` and
@@ -194,6 +234,10 @@ a server imports. The map module declares:
     scopes)``; a scope is something the hardware has *n* of.
 ``WITNESS``
     Name patterns worth reading back to record how a system was left.
+``SENSORS``
+    Name patterns of the readout's sensors, what ``cryodaq.status`` reads:
+    the shared FPGA monitor from ``_umux`` plus the sensors of the hardware
+    only this platform carries.
 
 The support module holds one :class:`~cryodaq.server.PlatformSupport` subclass, found
 by the composition beside the map, with plain rogue code in it:
@@ -213,6 +257,18 @@ by the composition beside the map, with plain rogue code in it:
     The configuration procedure: a :class:`~cryodaq.server.Setup` subclass
     whose ``steps`` are the firmware's own bring-up order, working on the tree
     directly and taking its paths from the map module beside it.
+
+The health module holds one function, found by :func:`health_of` beside the
+map:
+
+``read(sess, *, check)``
+    This platform's readiness facts by name, each a record with an ``ok``
+    and a ``__str__``; ``cryodaq.ready`` folds them into its record under
+    ``platform``. ``check`` asks for the platform's own check to be run
+    first (the AMC carrier's firmware health check of its links, which the
+    server runs inside the command); a platform whose facts are plain reads
+    takes and ignores it, and one with no facts of its own returns an empty
+    mapping.
 
 The checks that keep a platform honest are in ``tests/cryodaq``: every name
 must resolve on a dump of the platform's released package, every procedure

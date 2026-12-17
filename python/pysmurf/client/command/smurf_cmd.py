@@ -282,9 +282,6 @@ if __name__ == "__main__":
     parser.add_argument('--make-runfile', action='store_true', default=False,
         help='Make a new runfile.')
 
-    parser.add_argument('--status', action='store_true', default=False,
-        help='Dump status to screen')
-
     # Stop acq
     parser.add_argument('--stop-acq', action='store_true', default=False,
         help='Stop the data acquistion')
@@ -332,7 +329,7 @@ if __name__ == "__main__":
         args.plc + args.tune + args.start_acq + args.stop_acq + \
         args.last_tune + (args.use_tune is not None) + args.overbias_tes + \
         args.bias_bump + args.soft_reset + args.make_runfile + args.setup + \
-        args.flux_ramp_off + args.all_off + args.check_lock + args.status
+        args.flux_ramp_off + args.all_off + args.check_lock
     if n_cmds > 1:
         sys.exit(0)
 
@@ -455,10 +452,6 @@ if __name__ == "__main__":
     if args.all_off:
         S.log('Turning off everything')
         S.all_off()
-
-    ### Dump smurf status
-    if args.status:
-        print(S.dump_state(return_screen=True))
 
     ### Acquistion and resetting commands ###
     if args.start_acq:
