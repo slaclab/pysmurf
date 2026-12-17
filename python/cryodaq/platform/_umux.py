@@ -929,3 +929,14 @@ WITNESS = (
     'band[*].delay_us',
     'band[*].dsp.enable',
 )
+
+# The readout's sensors, what `cryodaq.status` reads: the carrier FPGA's die temperature
+# and supply rails, which every carrier of this generation has. A platform adds the
+# sensors of the hardware only it has -- a carrier's regulator, a converter board's
+# DACs -- in its own map.
+SENSORS = (
+    'carrier.fpga.temperature',
+    'carrier.fpga.vcc_int',
+    'carrier.fpga.vcc_aux',
+    'carrier.fpga.vcc_bram',
+)

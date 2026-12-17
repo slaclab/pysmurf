@@ -155,3 +155,5 @@ WITNESS = _umux.WITNESS + (
     'bay[*].attenuator[*].uc',
     'bay[*].attenuator[*].dc',
 )
+# No regulator beside the FPGA and no converter boards: the FPGA's sensors are the carrier's.
+SENSORS = _umux.SENSORS

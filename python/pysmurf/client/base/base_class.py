@@ -18,6 +18,7 @@ import logging
 
 import cryodaq
 import pysmurf
+import pysmurf.amplifiers
 from pysmurf.cryocard import CryoCard
 from pysmurf.client.util.pub import Publisher
 from .logger import SmurfLogger, SmurfLogHandler
@@ -185,11 +186,9 @@ class SmurfBase:
         # DACs are AD5790 chips
         self._rtm_slow_dac_max_volt = 10. # Max unipolar DAC voltage,
                                         # in Volts
-        self._rtm_slow_dac_nbits = 20
-        # x2 because _rtm_slow_dac_max_volt is the maximum *unipolar*
-        # voltage.  Units of Volt/bit
-        self._rtm_slow_dac_bit_to_volt = (2*self._rtm_slow_dac_max_volt/
-                                          (2**(self._rtm_slow_dac_nbits)))
+        self._rtm_slow_dac_nbits = pysmurf.amplifiers.DAC_BITS
+        # Units of Volt/bit; the toolkit's constant (+-10 V over the word).
+        self._rtm_slow_dac_bit_to_volt = pysmurf.amplifiers.SLOW_DAC_BIT_TO_VOLT
 
         # LUT table length for arbitrary waveform generation
         self._lut_table_array_length = 2048

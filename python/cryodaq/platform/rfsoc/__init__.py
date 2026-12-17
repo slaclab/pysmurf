@@ -41,6 +41,11 @@ REGISTERS = {**_umux.REGISTERS, **amc.AMC_CARRIER_REGISTERS}
 LEGACY = {**_umux.LEGACY, **amc.AMC_CARRIER_LEGACY}
 SCOPES = {**_umux.SCOPES, **amc.AMC_CARRIER_SCOPES}
 WITNESS = _umux.WITNESS
+# The carrier's regulator is in the tables it shares; there are no converter boards.
+SENSORS = _umux.SENSORS + (
+    'carrier.regulator.current',
+    'carrier.regulator.temperature[*]',
+)
 
 NAME = 'umux-rfsoc'
 

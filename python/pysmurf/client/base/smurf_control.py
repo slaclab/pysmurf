@@ -390,10 +390,10 @@ class SmurfControl(SmurfCommandMixin,
         :func:`cryodaq.setup` : The readout's part of it.
         :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_defaults_pv` : Runs the server's procedure alone.
         """
-        # If active, disable hardware logging while doing setup. Whatever
-        # happens in between -- a register write that times out, the record
-        # at the end failing to write -- the thread is resumed on the way out,
-        # or a failed setup would leave the hardware unlogged for good.
+        # If active, pause hardware logging while setup runs. Whatever
+        # happens in between -- a write that times out, a refused setup --
+        # the thread is resumed on the way out, or a failed setup would
+        # leave the hardware unlogged for good.
         if self._hardware_logging_thread is not None:
             self.log('Hardware logging is enabled.  Pausing for setup.',
                      (self.LOG_USER))

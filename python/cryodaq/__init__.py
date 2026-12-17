@@ -48,7 +48,9 @@ from cryodaq._errors import ConfigError, ConnectError, CryodaqError, SetupError,
 from cryodaq._session import (LOG_ERROR, LOG_INFO, LOG_USER, NullPublisher,
                               Paths, Session, ValidationReport, connect,
                               endpoint_of)
+from cryodaq._ready import Readiness, ready
 from cryodaq._setup import CONFIGURE_TIMEOUT_S, configure_server, setup
+from cryodaq._status import Status, status
 from cryodaq.config import Resolved
 from cryodaq.platform import COMMAND, PROCESS, VALUE, PlatformMap
 
@@ -58,6 +60,10 @@ __all__ = [
     'endpoint_of',
     # setting a system up
     'setup', 'configure_server', 'CONFIGURE_TIMEOUT_S', 'tracking', 'timing',
+    # is it up
+    'ready', 'Readiness',
+    # what is in the crate
+    'status', 'Status',
     # configuration
     'config', 'Resolved',
     # the map

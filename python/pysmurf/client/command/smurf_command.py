@@ -7690,54 +7690,23 @@ class SmurfCommandMixin(SmurfBase):
                 self.get_rtm_slow_dac_data_array(**kwargs))
 
     def get_amp_gate_voltage(self, amp):
-        r"""Gets the gate voltage for a cryogenic RF amplifier.
-
-        Reads the raw DAC value from the RTM and converts to volts
-        using the ``bit_to_V`` calibration factor from the pysmurf
-        config file (e.g. ``config['amplifier']['bit_to_V_hemt']``).
-        The conversion is: volts = bit_to_volt * dac_bits. The
-        RTM DAC output is routed through a voltage divider on the
-        cryocard before reaching the amplifier gate.
+        """Read the gate voltage of an amplifier (:func:`pysmurf.amplifiers.gate_voltage`).
 
         Args
         ----
         amp : str
-            Which amplifier. Use '50k' and 'hemt' for C02
-            cryocards, or '50k1', '50k2', 'hemt1', 'hemt2' for
-            C04/C05 cryocards.
+            The amplifier: ``hemt`` or ``50k`` on a C02 card, ``hemt1``,
+            ``hemt2``, ``50k1`` or ``50k2`` on a C04.
 
         Returns
         -------
-        volts : float
-            Gate voltage in volts.
-
-        See Also
-        --------
-        :func:`set_amp_gate_voltage` : Sets the gate voltage.
-        :func:`get_amplifier_biases` : Gets all amplifier states.
+        float or None
+            The gate voltage in volts; None offline.
         """
-        self.C.assert_amps_match_this_cryocard(list(amp))
-
-        if amp == 'hemt' or amp =='hemt1':
-            if amp == 'hemt':
-                bit_to_volt = self.amplifier['bit_to_V_hemt']
-            else:
-                bit_to_volt = self.amplifier['hemt1']['gate_bit_to_volt']
-
-            bits = self._get_by_name('rtm.amp_gate_dac.data_array')
-
-        elif amp == '50k':
-            dac_num = self.amplifier['dac_num_50k']
-            bit_to_volt = self.amplifier['bit_to_V_50k']
-            bits = self.get_rtm_slow_dac_data(dac_num)
-
-        else:
-            dac_num = self.amplifier[amp]['gate_dac_num']
-            bit_to_volt = self.amplifier[amp]['gate_bit_to_volt']
-            bits = self.get_rtm_slow_dac_data(dac_num)
-
-        volts = bit_to_volt * bits
-        return volts
+        if self.offline:
+            self.log('OFFLINE: not reading an amplifier gate', self.LOG_INFO)
+            return None
+        return pysmurf.amplifiers.gate_voltage(self._session, self.config, amp)
 
     def set_amp_gate_voltage(self, amp, voltage, override = False, **kwargs):
         r"""Sets the gate voltage of one cryogenic RF amplifier.
@@ -7771,58 +7740,40 @@ class SmurfCommandMixin(SmurfBase):
                                             override=override, card=self.C)
 
     def get_amp_drain_voltage(self, amp):
-        """
-        C04 only.
-
-        Args
-        ----
-        amp: str
-          Choose '50k' or 'hemt' for the C00, C01, C02, and '50k1', '50k2', 'hemt1', 'hemt2' for the C04.
-        """
-        self.C.assert_amps_match_this_cryocard(list(amp))
-
-        if not self.get_amp_drain_enable(amp):
-            self.log(f'get_amp_drain_voltage: The power supply for amp {amp} is off, therefore returning 0.0.')
-            return 0.0
-
-        dac_num = self.amplifier[amp]['drain_dac_num']
-        m = self.amplifier[amp]['drain_conversion_m']
-        b = self.amplifier[amp]['drain_conversion_b']
-        dac_volt = self.get_rtm_slow_dac_volt(dac_num)
-        out_volt = m * dac_volt + b
-
-        return out_volt
-
-    def get_amp_drain_enable(self, amp):
-        """Gets whether the drain power supply is enabled for a cryogenic RF amplifier.
-
-        Reads the cryocard power-supply enable register and checks
-        whether the bit(s) for the specified amplifier are set.
+        """Read the drain voltage of a C04 card's amplifier (:func:`pysmurf.amplifiers.drain_voltage`).
 
         Args
         ----
         amp : str
-            Amplifier name.  One of 'hemt', '50k' (C02 revision
-            cryostat card) or 'hemt1', 'hemt2', '50k1', '50k2'
-            (C04/C05 revision cryostat card).
+            The amplifier: ``hemt1``, ``hemt2``, ``50k1`` or ``50k2``.
 
         Returns
         -------
-        bool
-            True if the drain power supply is enabled.
-
-        See Also
-        --------
-        :func:`set_amp_drain_enable` : Enable or disable.
-        :func:`set_amp_drain_voltage` : Preferred interface (C04/C05).
+        float or None
+            The drain voltage in volts, 0.0 when its supply is off; None offline.
         """
-        self.C.assert_amps_match_this_cryocard(list(amp))
+        if self.offline:
+            self.log('OFFLINE: not reading an amplifier drain', self.LOG_INFO)
+            return None
+        return pysmurf.amplifiers.drain_voltage(self._session, self.config, amp, card=self.C)
 
-        power_bitmask = self.amplifier[amp]['power_bitmask']
-        power = self.C.read_ps_en()
-        power_masked = power & power_bitmask
+    def get_amp_drain_enable(self, amp):
+        """Whether an amplifier's drain supply is on (:func:`pysmurf.amplifiers.drain_enabled`).
 
-        return power_masked > 0
+        Args
+        ----
+        amp : str
+            The amplifier.
+
+        Returns
+        -------
+        bool or None
+            None offline.
+        """
+        if self.offline:
+            self.log('OFFLINE: not reading an amplifier supply', self.LOG_INFO)
+            return None
+        return pysmurf.amplifiers.drain_enabled(self._session, self.config, amp, card=self.C)
 
     def set_amp_drain_enable(self, amp, enable):
         """Enables or disables the drain power supply for a cryogenic RF amplifier.
@@ -7928,92 +7879,37 @@ class SmurfCommandMixin(SmurfBase):
             self.set_rtm_slow_dac_volt(dac_num, dac_volt)
 
     def get_amp_drain_current(self, amp):
-        """Measures the drain current for a cryogenic RF amplifier.
-
-        Reads a current-sense voltage from the cryostat card PIC ADC,
-        then converts to milliamps using the configured op-amp gain
-        and sense resistor.  Because the current is sensed before the
-        LDO, there is a small offset (typically < 1 mA) which is
-        subtracted using the Id_offset parameter in the cfg file
-        (hemt_Id_offset, 50k_Id_offset, or per-amp drain_offset).
+        """Read an amplifier's drain current (:func:`pysmurf.amplifiers.drain_current_ma`).
 
         Args
         ----
         amp : str
-            Amplifier name.  One of 'hemt', '50k' (C02 revision
-            cryostat card) or 'hemt1', 'hemt2', '50k1', '50k2'
-            (C04/C05 revision cryostat card).
+            The amplifier.
 
         Returns
         -------
-        float
-            Measured drain current in milliamps.
-
-        See Also
-        --------
-        :func:`get_amp_drain_current_dict` : Measure all amplifiers.
+        float or None
+            The drain current in mA; None offline.
         """
-        self.C.assert_amps_match_this_cryocard(list(amp))
-
-        address = self.amplifier[amp]['drain_pic_address']
-        drain_opamp_gain = self.amplifier[amp]['drain_opamp_gain']
-
-        if amp == 'hemt':
-            drain_resistor = self.amplifier['hemt_Vd_series_resistor']
-            drain_offset = self.amplifier['hemt_Id_offset']
-
-        elif amp == '50k':
-            drain_resistor = self.amplifier['50K_amp_Vd_series_resistor']
-            drain_offset = self.amplifier['50k_Id_offset']
-
-        else:
-            drain_resistor = self.amplifier[amp]['drain_resistor']
-            drain_offset = self.amplifier[amp]['drain_offset']
-
-        volt = self.C.get_volt(address)
-        amp = 2 * (volt / drain_opamp_gain) / drain_resistor
-        out_milliamp = 1000 * amp
-        out_milliamp_offset = out_milliamp - drain_offset
-
-        return out_milliamp_offset
+        if self.offline:
+            self.log('OFFLINE: not reading an amplifier drain current', self.LOG_INFO)
+            return None
+        return pysmurf.amplifiers.drain_current_ma(self._session, self.config, amp, card=self.C)
 
     @_scheduled_for_removal('nothing in pysmurf or sodetlib calls it')
     def get_amp_drain_current_dict(self):
-        """Measures drain current for all cryogenic RF amplifiers.
-
-        Returns two entries on C02 revision cryostat cards ('hemt',
-        '50k') or four on C04/C05 revision cryostat cards ('hemt1',
-        'hemt2', '50k1', '50k2').
-
-        .. deprecated:: 11.5.0
-           Scheduled for removal: nothing in pysmurf or sodetlib calls it.
-           It still works. If you call it, say so before it goes -- searching
-           this repository and sodetlib cannot see a test-stand script or a
-           notebook.
+        """Every amplifier's drain current, from :func:`pysmurf.amplifiers.biases`.
 
         Returns
         -------
-        dict
-            Amplifier name to drain current in milliamps.
-
-        See Also
-        --------
-        :func:`get_amp_drain_current` : Single-amplifier measurement.
+        dict or None
+            Amplifier to drain current in mA; None offline.
         """
-        amp_gate_currents = dict()
-        major, minor, patch = self.C.get_fw_version()
-
-        if major == 4:
-            for amp in self.C.list_of_c04_amps:
-                current = self.get_amp_drain_current(amp)
-                amp_gate_currents[amp] = current
-
-        elif major == 1 or major == 10:
-            for amp in self.C.list_of_c02_amps:
-                current = self.get_amp_drain_current(amp)
-                amp_gate_currents[amp] = current
-
-        return amp_gate_currents
+        if self.offline:
+            self.log('OFFLINE: not reading the amplifier drain currents', self.LOG_INFO)
+            return None
+        biases = pysmurf.amplifiers.biases(self._session, self.config, card=self.C)
+        return {amp: bias.drain_current_ma for amp, bias in biases.items()}
 
     def set_amp_defaults(self):
         """Applies default gate bias to all cryogenic RF amplifiers.
@@ -8040,53 +7936,36 @@ class SmurfCommandMixin(SmurfBase):
         pysmurf.amplifiers.gate_defaults(self._session, self.config, card=self.C)
 
     def get_amplifier_biases(self):
-        """Returns bias state for all cryogenic RF amplifiers.
+        """Read every amplifier's gate voltage, drain current and supply state.
 
-        On C02 revision cryostat cards, returns gate voltages, drain
-        currents, and drain enable states for 'hemt' and '50k'.  On
-        C04/C05 revision cryostat cards, also returns drain voltages
-        for 'hemt1', 'hemt2', '50k1', '50k2'.
+        Forwards to :func:`pysmurf.amplifiers.biases` with this client's
+        configuration and cryostat card. The card's revision says which
+        amplifiers there are: a C02's ``hemt`` and ``50k``, a C04's ``50k1``,
+        ``50k2``, ``hemt1`` and ``hemt2`` (with their drain voltages too).
 
         Returns
         -------
-        dict
-            Keys are '{amp}_{param}' strings, e.g. 'hemt_gate_volt',
-            'hemt_drain_current', 'hemt_enable', and on C04/C05 also
-            'hemt1_drain_volt'.
+        dict or None
+            ``<amp>_gate_volt``, ``<amp>_drain_current``, ``<amp>_enable``
+            and, on a C04, ``<amp>_drain_volt`` for every amplifier; None
+            offline.
+
+        Raises
+        ------
+        ValueError
+            A cryostat card revision this does not know.
         """
-
-        amp_dict = dict()
-        major, minor, patch = self.C.get_fw_version()
-
-        if major == 1 or major == 10:
-            for amp in self.C.list_of_c02_amps:
-                voltage = self.get_amp_gate_voltage(amp)
-                amp_dict[amp + '_gate_volt'] = voltage
-
-                current = self.get_amp_drain_current(amp)
-                amp_dict[amp + '_drain_current'] = current
-
-                enable = self.get_amp_drain_enable(amp)
-                amp_dict[amp + '_enable'] = enable
-        elif major == 4:
-            for amp in self.C.list_of_c04_amps:
-                voltage = self.get_amp_gate_voltage(amp)
-                amp_dict[amp + '_gate_volt'] = voltage
-
-                voltage = self.get_amp_drain_voltage(amp)
-                amp_dict[amp + '_drain_volt'] = voltage
-
-                current = self.get_amp_drain_current(amp)
-                amp_dict[amp + '_drain_current'] = current
-
-                enable = self.get_amp_drain_enable(amp)
-                amp_dict[amp + '_enable'] = enable
-        else:
-            raise ValueError(
-                f"Did not recognize cryo-card major version {major}. "
-                f"Read version {major}.{minor}.{patch} from CC."
-            )
-
+        if self.offline:
+            self.log('OFFLINE: not reading the amplifier biases', self.LOG_INFO)
+            return None
+        biases = pysmurf.amplifiers.biases(self._session, self.config, card=self.C)
+        amp_dict = {}
+        for amp, bias in biases.items():
+            amp_dict[amp + '_gate_volt'] = bias.gate_volt
+            if bias.drain_volt is not None:
+                amp_dict[amp + '_drain_volt'] = bias.drain_volt
+            amp_dict[amp + '_drain_current'] = bias.drain_current_ma
+            amp_dict[amp + '_enable'] = bias.drain_enabled
         return amp_dict
 
     @_scheduled_for_removal('nothing in pysmurf or sodetlib calls it')
@@ -11358,100 +11237,59 @@ class SmurfCommandMixin(SmurfBase):
 
         return result.stdout.decode(),result.stderr.decode()
 
-    def get_fru_info(self,board,bay=None,slot_number=None,shelf_manager=None):
-        r"""Returns FRU information for SMuRF board.
+    def get_fru_info(self, board, bay=None, slot_number=None, shelf_manager=None):
+        """FRU information for one of this carrier's boards, from the inventory the server published.
 
-        Wrapper for dumping the FRU information for SMuRF boards using
-        shell commands.
+        The launcher read every board's FRU through the crate's shelf manager
+        when it started the server, and the server publishes the record; this
+        reads it back (:func:`cryodaq.status`). Nothing runs on this host.
 
         Args
         ----
         board : str
-            Which board to return FRU informationf for.  Valid options
-            include 'amc', 'carrier', or 'rtm'.  If 'amc', must also
-            provide the bay argument.
-        bay : int, optional, default None
-            Which bay to return the AMC FRU information for.  Used
-            only if board='amc'.
-        slot_number : int or None, optional, default None
-            The crate slot number that the AMC is installed into.  If
-            None, defaults to the
-            :class:`~pysmurf.client.base.smurf_control.SmurfControl`
-            class attribute
-            :attr:`~pysmurf.client.base.smurf_control.SmurfControl.slot_number`.
-        shelf_manager : str or None, optional, default None
-            Shelf manager ip address.  If None, defaults to the
-            :class:`~pysmurf.client.base.smurf_control.SmurfControl`
-            class attribute
-            :attr:`~pysmurf.client.base.smurf_control.SmurfControl.shelf_manager`.
-            For typical systems the default name of the shelf manager
-            is 'shm-smrf-sp01'.
+            ``amc``, ``rtm`` or ``carrier``.
+        bay : int, optional
+            For an AMC, which bay (0 or 1).
+        slot_number, shelf_manager : optional
+            Kept for callers; the inventory is this server's slot's, as its
+            launcher read it, and another slot's cannot be read from here.
 
         Returns
         -------
-        fru_info_dict : dict
-            Dictionary of requested FRU information.  Returns None if
-            board not a valid option, board not present in slot, slot
-            not present in shelf, or if no AMC is up in the requested
-            bay.
+        dict or None
+            The FRU fields as the shelf manager's tool printed them, name to
+            value; None offline, when the server published no inventory, when
+            the board is absent, or when its FRU could not be read.
         """
-        if slot_number is None:
-            slot_number=self.slot_number
-        if shelf_manager is None:
-            shelf_manager=self.shelf_manager
-
-        valid_board_options=['amc','rtm','carrier']
-        if board not in valid_board_options:
-            self.log(f'ERROR : {board} not in list of valid board options {valid_board_options}.  Returning None.',self.LOG_ERROR)
+        if self.offline:
+            self.log('OFFLINE: no server to ask for the crate inventory', self.LOG_INFO)
             return None
-
-        shell_cmd=''
-        shell_cmd_prefix=None
-        if board=='amc':
-            shell_cmd_prefix='amc'
-            # require bay argument
-            if bay is None:
-                self.log('ERROR : Must provide AMC bay.  Returning None.',self.LOG_ERROR)
+        if board not in ('amc', 'rtm', 'carrier'):
+            self.log(f'ERROR : {board} not in list of valid board options [amc, rtm, carrier].  Returning None.',
+                     self.LOG_ERROR)
+            return None
+        if board == 'amc':
+            if bay not in (0, 1):
+                self.log('ERROR : Must provide AMC bay, 0 or 1.  Returning None.', self.LOG_ERROR)
                 return None
-            if bay not in [0,1]:
-                self.log('ERROR : bay argument can only be 0 or 1.  Returning None.',self.LOG_ERROR)
-                return None
-            shell_cmd+=f'/{bay*2}'
-        elif board=='rtm':
-            # require bay argument
-            shell_cmd_prefix='rtm'
-        else: # only carrier left
-            shell_cmd_prefix='fru'
-
-        shell_cmd=f'cba_{shell_cmd_prefix}_init -d {shelf_manager}/{slot_number}'+shell_cmd
-        stdout,stderr=self.shell_command(shell_cmd)
-
-        # Error handling
-        if 'AMC not present in bay' in stdout:
-            self.log('ERROR : AMC not present in bay!  Returning None.',
-                     self.LOG_ERROR)
+            # The shelf manager numbers the two bays 0 and 2.
+            key = f'amc{2 * bay}'
+        else:
+            key = board
+        inventory = cryodaq.status(self._session).inventory
+        if inventory is None:
+            self.log('ERROR : The server published no crate inventory (it was not launched from one).  '
+                     'Returning None.', self.LOG_ERROR)
             return None
-        if 'Slot not present in shelf' in stdout:
-            self.log('ERROR : Slot not present in shelf!  Returning None.',
-                     self.LOG_ERROR)
+        record = inventory.get(key)
+        if record is None:
+            self.log(f'ERROR : The launcher could not read the {board} FRU: '
+                     f'{inventory.get("errors", {}).get(key)}.  Returning None.', self.LOG_ERROR)
             return None
-        if 'Board not present in slot' in stdout:
-            self.log('ERROR : Board not present in slot!  Returning None.',
-                     self.LOG_ERROR)
+        if record is False:
+            self.log(f'ERROR : {board} not present!  Returning None.', self.LOG_ERROR)
             return None
-        else: # parse and return fru information for this board
-            stdout=stdout.split('\n')
-            fru_info_dict={}
-            for line in stdout:
-                if ':' in line:
-                    splitline=line.split(':')
-                    if len(splitline)==2:
-                        fru_key=splitline[0].lstrip().rstrip()
-                        fru_value=splitline[1].lstrip().rstrip()
-                        if len(fru_value)>0: # skip header
-                            fru_info_dict[fru_key]=fru_value
-
-        return fru_info_dict
+        return dict(record)
 
     @_scheduled_for_removal('nothing in pysmurf or sodetlib calls it')
     def get_readout_delay(self, **kwargs):

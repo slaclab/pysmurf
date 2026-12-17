@@ -488,6 +488,35 @@ def check_every_witness_name_is_in_the_map():
             assert name in pmap, f"{pmap.name} witnesses {name}, which it cannot resolve"
 
 
+def check_every_sensor_name_is_in_the_map():
+    """A map's sensors are names it resolves, and they start with the FPGA monitor every carrier has."""
+    for pmap in platform.MAPS:
+        for name in pmap.sensors:
+            assert name in pmap, f"{pmap.name} lists sensor {name}, which it cannot resolve"
+        assert pmap.sensors[:4] == ('carrier.fpga.temperature', 'carrier.fpga.vcc_int',
+                                    'carrier.fpga.vcc_aux', 'carrier.fpga.vcc_bram'), pmap.sensors
+
+
+def check_every_platform_has_a_health_reader_over_the_names_its_map_has():
+    """``health_of`` finds a ``read`` beside every map, and what it reads is what the map names.
+
+    The readiness facts a platform adds are its own module's, so the gate that
+    the module exists is here; that it reads only names the map resolves is
+    the per-platform T1 contract, which runs it on an emulated tree. What is
+    pinned here is the convention: a reader per platform, callable with the
+    options ``cryodaq.ready`` passes.
+    """
+    import inspect
+    for pmap in platform.MAPS:
+        read = platform.health_of(pmap)
+        assert callable(read), (pmap.name, read)
+        parameters = inspect.signature(read).parameters
+        assert 'sess' in parameters, f"{pmap.module}.health.read takes no session"
+        assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()) \
+            or 'check' in parameters, \
+            f"{pmap.module}.health.read does not take the options ready() passes"
+
+
 # --------------------------------------------------------------------------
 
 def main():

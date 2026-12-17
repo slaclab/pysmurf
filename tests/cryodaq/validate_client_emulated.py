@@ -515,6 +515,94 @@ def check_the_description_says_what_the_server_is():
     assert SESSION.configured, 'the server was configured before this session opened'
 
 
+def check_readiness_reports_what_this_platform_has_and_nothing_it_has_not():
+    """``ready()`` carries the facts every platform has and, by name, the ones this platform's health module reads.
+
+    The contract is per platform: converter serial links and the firmware's
+    verdict on them are the AMC carrier's (``jesd``, from its own health
+    module), a frozen RF-ADC calibration the RFMC's (``adc_calibration``),
+    and the RFSoC adds nothing. A fact a platform does not have is not in
+    its record rather than guessed, and the facts every platform has -- the
+    server's configured flags, the enabled bays, the bands -- must agree with
+    what the session already reports. The firmware's health check is not run
+    here (it is the server's command; the last verdict is read), so the
+    check is as fast as the reads.
+    """
+    r = cryodaq.ready(SESSION, check=False)
+    assert r.configured is True and r.configuring is False, (r.configured, r.configuring)
+    assert r.enabled_bays == tuple(int(b) for b in SESSION.get('application.enabled_bays')), r.enabled_bays
+    assert r.bands == tuple(SESSION.indices('band')), r.bands
+    assert r.timing_mode == cryodaq.timing.mode(SESSION), r.timing_mode
+    # The map says what the platform has; the record must carry exactly that.
+    has_links = 'bay[*].jesd.tx_enable' in SESSION.pmap and 'application.jesd_status' in SESSION.pmap
+    has_adc_cal = 'adc_calibration.frozen' in SESSION.pmap
+    assert (has_links, has_adc_cal) == {'amc': (True, False), 'rfsoc': (False, False),
+                                        'rfmc': (False, True)}[PLATFORM], \
+        f"the {PLATFORM} map changed what it names: links {has_links}, adc cal {has_adc_cal}"
+    expected = {'jesd'} if has_links else set()
+    expected |= {'adc_calibration'} if has_adc_cal else set()
+    assert set(r.platform) == expected, (set(r.platform), expected)
+    if has_links:
+        jesd = r.platform['jesd']
+        assert set(jesd.links) == set(r.enabled_bays), jesd.links
+        for bay, link in jesd.links.items():
+            assert isinstance(link.tx_ok, bool) and isinstance(link.rx_ok, bool), (bay, link)
+        assert jesd.verdict in ('Unlocked', 'Locked', 'Checking', 'Not found'), jesd.verdict
+    if has_adc_cal:
+        cal = r.platform['adc_calibration']
+        assert cal.bands == r.bands and set(cal.frozen) <= set(r.bands), cal
+    # The platform's facts are what decide `ok` beyond the core's: an emulated
+    # tree reports whatever its registers hold, so what is pinned is the rule,
+    # not the value -- a record that says ok has nothing measured against it.
+    core_ok = r.configured and not r.configuring and r.ramp_trigger_consistent is not False
+    assert r.ok == (core_ok and all(fact.ok for fact in r.platform.values())), r
+    assert str(r).startswith('ready: '), str(r)
+
+
+def check_status_reports_the_inventory_and_the_sensors_this_platform_has():
+    """``status()`` is the session's identity, the published inventory and every sensor the map names.
+
+    The identity is a copy of the dict the session read at connect, not a
+    second read; the inventory is None on a server launched without one (this
+    emulated tree) and a parsed record otherwise; the sensors are the map's,
+    expanded to the indices the tree has (``PlatformMap.sensors``) -- the carrier's regulator and the
+    converter boards' DACs on the AMC carrier, the regulator alone where the
+    RFSoC takes the carrier's tables, the FPGA's alone on the RFMC -- less any
+    the tree was built without (the emulated carriers have no regulator
+    device at all) -- and every one of them reads: a None would be a sensor
+    that is on the tree and did not answer.
+    """
+    s = cryodaq.status(SESSION)
+    assert s.description == SESSION.description and s.description is not SESSION.description, \
+        'the identity is a copy of what the session read at connect, not a second read and not its dict'
+    assert s.uptime == SESSION.get('firmware.uptime'), s.uptime
+    published = SESSION.get('application.hardware_inventory')
+    assert (s.inventory is None) == (not published), (s.inventory, published)
+    names = list(s.sensors)
+    assert names[:4] == ['carrier.fpga.temperature', 'carrier.fpga.vcc_int', 'carrier.fpga.vcc_aux',
+                         'carrier.fpga.vcc_bram'], names
+    has_regulator = 'carrier.regulator.current' in SESSION.pmap
+    has_dac_sensors = 'bay[*].dac[*].temperature' in SESSION.pmap
+    assert (has_regulator, has_dac_sensors) == {'amc': (True, True), 'rfsoc': (True, False),
+                                                'rfmc': (False, False)}[PLATFORM], (has_regulator, has_dac_sensors)
+    regulator = [n for n in names if n.startswith('carrier.regulator.')]
+    dacs = [n for n in names if n.startswith('bay[')]
+    assert bool(dacs) == has_dac_sensors, names
+    # The map names the regulator on both carriers; the emulated trees are
+    # built without the device, so what is pinned is that the record has
+    # exactly the regulator readings the tree resolves -- none here, three
+    # on hardware -- and never one the tree lacks.
+    on_tree = SESSION.validate(['carrier.regulator.current', 'carrier.regulator.temperature[1]',
+                                'carrier.regulator.temperature[2]']).resolved if has_regulator else ()
+    assert regulator == list(on_tree), (regulator, on_tree)
+    if has_dac_sensors:
+        bays = [int(b) for b in SESSION.get('application.enabled_bays')]
+        assert dacs == [f'bay[{b}].dac[{d}].temperature' for b in bays for d in (0, 1)], dacs
+    unread = [n for n, v in s.sensors.items() if v is None]
+    assert not unread, unread
+    assert str(s).startswith(f"{SESSION.endpoint}: "), str(s)
+
+
 def check_a_recorded_configuration_is_read_back_from_the_server():
     """record_config() writes the ApplicationConfig nodes the real server attaches; resolved_config() reads them.
 

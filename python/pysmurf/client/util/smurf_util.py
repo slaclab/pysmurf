@@ -2337,170 +2337,116 @@ class SmurfUtilMixin(SmurfBase):
     def check_jesd(self, bay, silent_if_valid=False, max_timeout_sec=60):
         """Checks JESD status for requested bay.
 
-        Queries the Jesd tx and rx and compares the data_valid and
-        enable bits.  If newer Rogue `AppTop.JesdHealth` method is
-        available, returns its status.
+        Forwards to :func:`cryodaq.ready`, whose record carries the AMC
+        carrier's links under ``jesd``: each direction's data-valid bits
+        against its enable bits for every enabled bay, and the firmware's
+        verdict after running its health check.
 
         Args
         ----
         bay : int
             Which bay (0 or 1).
         silent_if_valid : bool, optional, default False
-            If True, does not print anything if things are working.
+            Kept for its callers; the readiness record logs every link as it
+            reads it.
         max_timeout_sec : float, optional, default 60.0
-            Seconds to wait for JESD health check to complete before
-            giving up.  Passed to
-            :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_check_jesd`
+            Kept for its callers and ignored: the server runs the health
+            check inside the command, which returns when it is over.
 
         Returns
         -------
-        jesd_tx : bool
-            True if DataValid = Enable for this bay's JesdTx,
-            otherwise False.
-        jesd_rx : bool
-            True if DataValid = Enable for this bay's JesdRx,
-            otherwise False.
+        jesd_tx : bool or None
+            True if DataValid = Enable for this bay's JesdTx, otherwise
+            False; None offline, or when the bay is not enabled or the
+            platform has no such links.
+        jesd_rx : bool or None
+            The same for this bay's JesdRx.
         jesd_status : str or None
-            System (all bays) JESD health status (see
-            :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.get_jesd_status`
-            for a description of the possible statuses).
-
-        See Also
-        --------
-        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.set_check_jesd` :
-              Gets the status of the Rogue `AppTop.JesdHealth`
-              method.
-
+            System (all bays) JESD health status: ``Locked``, ``Unlocked``,
+            ``Checking`` or ``Not found``; None offline or where the platform
+            publishes no verdict.
         """
-        # JESD Tx
-        jesd_tx_enable = self.get_jesd_tx_enable(bay)
-        jesd_tx_valid = self.get_jesd_tx_data_valid(bay)
-        jesd_tx_ok = (jesd_tx_enable==jesd_tx_valid)
-        if not jesd_tx_ok:
-            self.log("JESD Tx DOWN", self.LOG_ERROR)
-        else:
-            if not silent_if_valid:
-                self.log("JESD Tx Okay", self.LOG_USER)
-
-        # JESD Rx
-        jesd_rx_enable = self.get_jesd_rx_enable(bay)
-        jesd_rx_valid = self.get_jesd_rx_data_valid(bay)
-        jesd_rx_ok = (jesd_rx_enable==jesd_rx_valid)
-        if not jesd_rx_ok:
-            self.log("JESD Rx DOWN", self.LOG_ERROR)
-        else:
-            if not silent_if_valid:
-                self.log("JESD Rx Okay", self.LOG_USER)
-
-        # New checks introduced
-        status = self.set_check_jesd(max_timeout_sec)
-
-        return (jesd_tx_ok, jesd_rx_ok, status)
+        if self.offline:
+            self.log('OFFLINE: not checking the JESD links', self.LOG_INFO)
+            return (None, None, None)
+        jesd = cryodaq.ready(self._session).platform.get('jesd')
+        if jesd is None:
+            self.log('This platform has no converter serial links to check', self.LOG_ERROR)
+            return (None, None, None)
+        link = jesd.links.get(bay)
+        if link is None:
+            self.log(f'Bay {bay} is not enabled', self.LOG_ERROR)
+            return (None, None, jesd.verdict)
+        return (link.tx_ok, link.rx_ok, jesd.verdict)
 
     def get_fpga_status(self):
         """
         Loads FPGA status checks if JESD is ok.
 
+        The firmware's identity from its registers; the JESD links from
+        :func:`cryodaq.ready`, for the bays the server enabled, as whether
+        each direction's data-valid bits equal its enable bits.
+
         Returns
         -------
-        ret : dict
-            A dictionary containing uptime, fpga_version, git_hash,
-            build_stamp, jesd_tx_enable, and jesd_tx_valid
+        ret : dict or None
+            uptime, fpga_version, git_hash, build_stamp, jesd_tx_ok and
+            jesd_rx_ok (bay to bool, for the enabled bays whose links the
+            platform has). None offline.
         """
-        uptime = self.get_fpga_uptime()
-        fpga_version = self.get_fpga_version()
-        git_hash = self.get_fpga_git_hash()
-        build_stamp = self.get_fpga_build_stamp()
-
-        self.log("Build stamp: " + str(build_stamp), self.LOG_USER)
-        self.log("FPGA version: Ox" + str(fpga_version), self.LOG_USER)
-        self.log("FPGA uptime: " + str(uptime), self.LOG_USER)
-
-        jesd_tx_enable = [False, False]
-        jesd_tx_valid = [False, False]
-        jesd_rx_enable = [False, False]
-        jesd_rx_valid = [False, False]
-        for bay in range(2):
-            jesd_tx_enable[bay] = self.get_jesd_tx_enable(bay)
-            jesd_tx_valid[bay] = self.get_jesd_tx_data_valid(bay)
-            if jesd_tx_enable[bay] != jesd_tx_valid[bay]:
-                self.log(f"JESD Tx DOWN on BAY {bay}", self.LOG_USER)
-            else:
-                self.log(f"JESD Tx Okay on BAY {bay}", self.LOG_USER)
-
-            jesd_rx_enable[bay] = self.get_jesd_rx_enable(bay)
-            jesd_rx_valid[bay] = self.get_jesd_rx_data_valid(bay)
-            if jesd_rx_enable[bay] != jesd_rx_valid[bay]:
-                self.log(f"JESD Rx DOWN on BAY {bay}", self.LOG_USER)
-            else:
-                self.log(f"JESD Rx Okay on BAY {bay}", self.LOG_USER)
-
-        # dict containing all values
+        if self.offline:
+            self.log('OFFLINE: not reading the FPGA status', self.LOG_INFO)
+            return None
         ret = {
-            'uptime' : uptime,
-            'fpga_version' : fpga_version,
-            'git_hash' : git_hash,
-            'build_stamp' : build_stamp,
-            'jesd_tx_enable' : jesd_tx_enable,
-            'jesd_tx_valid' : jesd_tx_valid,
-            'jesd_rx_enable': jesd_rx_enable,
-            'jesd_rx_valid' : jesd_rx_valid,
+            'uptime': self.get_fpga_uptime(),
+            'fpga_version': self.get_fpga_version(),
+            'git_hash': self.get_fpga_git_hash(),
+            'build_stamp': self.get_fpga_build_stamp(),
         }
-
+        self.log("Build stamp: " + str(ret['build_stamp']), self.LOG_USER)
+        self.log("FPGA version: Ox" + str(ret['fpga_version']), self.LOG_USER)
+        self.log("FPGA uptime: " + str(ret['uptime']), self.LOG_USER)
+        jesd = cryodaq.ready(self._session, check=False).platform.get('jesd')
+        links = {} if jesd is None else jesd.links
+        ret['jesd_tx_ok'] = {bay: link.tx_ok for bay, link in links.items()}
+        ret['jesd_rx_ok'] = {bay: link.rx_ok for bay, link in links.items()}
         return ret
 
     def which_bays(self):
         r"""Which carrier AMC bays are enabled.
 
-        Returns which AMC bays were enabled on pysmurf server startup.
-        Each SMuRF carrier has two AMC bays, indexed by an integer,
-        either 0 or 1.  If looking at an installed carrier from the
-        front of a crate, bay 0 is on the right and bay 1 is on the
+        Returns which AMC bays the pysmurf server built its tree with, as
+        the server reports them (``application.enabled_bays``), read each
+        time it is asked. Each SMuRF carrier has two AMC bays, indexed by
+        an integer, either 0 or 1. If looking at an installed carrier from
+        the front of a crate, bay 0 is on the right and bay 1 is on the
         left.
 
-        A bay is enabled if the `--disable-bay#` argument is not
-        provided as a startup argument to the pysmurf server where #
-        is the bay number, either 0 or 1.  The pysmurf server startup
-        arguments are returned by the
-        :func:`~pysmurf.client.command.smurf_command.SmurfCommandMixin.get_smurf_startup_args`
-        routine.
-
         Returns
         -------
-        bays : list of int
-            Which bays were enabled on pysmurf server startup.
+        bays : list of int or None
+            Which bays the server enabled; None offline.
         """
-        if hasattr(self, '_cached_enabled_bays'):
-            return self._cached_enabled_bays
-
-        # New method of getting enabled bays:
-        enabled_bays = self.get_enabled_bays()
-
-        if enabled_bays is None:  # Then new rogue var doesn't exist
-            # Old method of getting enabled bays
-            smurf_startup_args = self.get_smurf_startup_args()
-
-            # Bays are enabled unless --disable-bay{bay} is provided to
-            # the pysmurf server on startup.
-            enabled_bays = []
-            for bay in [0, 1]:
-                if f'--disable-bay{bay}' not in smurf_startup_args:
-                    enabled_bays.append(bay)
-
-        self._cached_enabled_bays = enabled_bays
-        return enabled_bays
+        if self.offline:
+            self.log('OFFLINE: no server to ask which bays are enabled', self.LOG_INFO)
+            return None
+        return [int(bay) for bay in self.get_enabled_bays()]
 
     def which_bands(self):
-        """Which bands the carrier firmware was built for.
+        """Which bands this server's tree has.
+
+        The bands the firmware was built for, as the tree the server
+        composed has them (:meth:`cryodaq.Session.indices`).
 
         Returns
         -------
-        bands : list of int
-            Which bands the carrier firmware was built for.
+        bands : list of int or None
+            The bands this tree has; None offline.
         """
-        build_dsp_g=self.get_build_dsp_g()
-        bands=[b for b,x in enumerate(bin(build_dsp_g)[2:]) if x=='1']
-        return bands
+        if self.offline:
+            self.log('OFFLINE: no server to ask which bands it has', self.LOG_INFO)
+            return None
+        return list(self._session.indices('band'))
 
     def freq_to_subband(self, band, freq):
         """
@@ -4149,10 +4095,14 @@ class SmurfUtilMixin(SmurfBase):
     # set by array, not by channel
         self.set_amplitude_scale_array(band,new_amplitude_scale_array)
 
-    __hardware_logging_pause_event=None
+    # Hardware logging: a thread that appends one row of the system's
+    # temperatures and supplies to a text file every few seconds, for a
+    # thermal test to plot while it runs. The columns and their order are a
+    # contract with the scripts that read the file by column number.
+    __hardware_logging_pause_event = None
 
     def pause_hardware_logging(self):
-        """Pauses hardware logging thread.
+        """Pause the hardware logging thread; the file keeps its place.
 
         See Also
         --------
@@ -4163,7 +4113,7 @@ class SmurfUtilMixin(SmurfBase):
         self.__hardware_logging_pause_event.set()
 
     def resume_hardware_logging(self):
-        """Resumes hardware logging thread.
+        """Resume a paused hardware logging thread.
 
         See Also
         --------
@@ -4173,16 +4123,15 @@ class SmurfUtilMixin(SmurfBase):
         """
         self.__hardware_logging_pause_event.clear()
 
-    __hardware_log_file=None
+    __hardware_log_file = None
 
     def get_hardware_log_file(self):
-        """Returns path to current hardware log file.
+        """The file the hardware logging thread writes to.
 
         Returns
         -------
         str or None
-           Path on disk to current hardware log file.  If not
-           currently hardware logging, returns None.
+            The path, or None when no logging thread has been started.
 
         See Also
         --------
@@ -4190,27 +4139,27 @@ class SmurfUtilMixin(SmurfBase):
         """
         return self.__hardware_log_file
 
-    _hardware_logging_thread=None
-    __hardware_logging_stop_event=None
+    _hardware_logging_thread = None
+    __hardware_logging_stop_event = None
 
-    def start_hardware_logging(self,filename=None,wait_btw_sec=5.0):
-        """Starts hardware logging in external thread.
+    def start_hardware_logging(self, filename=None, wait_btw_sec=5.0):
+        """Start logging the hardware's temperatures and supplies to a file.
+
+        A daemon thread appends one row (:func:`get_hardware_log_entry`)
+        every ``wait_btw_sec`` seconds. The header is written once, when the
+        file is created; appending to a file whose header differs is refused,
+        since two loggers with different columns would make one unreadable
+        file. Rows are written under an exclusive lock so several clients
+        (one per carrier) can share one file.
 
         Args
         ----
         filename : str or None, optional, default None
-           Name of file on disk to write hardware logging to
-           (including path).  If None, file name is automatically
-           generated as *CTIME_hwlog.dat* with CTIME the current unix
-           epoch timestamp returned by
-           :func:`~pysmurf.client.base.smurf_control.SmurfControl.get_timestamp`,
-           and saved in the directory specified by the
-           :class:`~pysmurf.client.base.smurf_control.SmurfControl`
-           class attribute
-           :attr:`~pysmurf.client.base.smurf_control.SmurfControl.output_dir`.
-        wait_btw_sec : float, optional, default 5.0 Time to wait, in
-           seconds, between each poll of the hardware registers being
-           logged.
+           The file to write, including its path. None names
+           ``<ctime>_hwlog.dat`` in this client's output directory, with
+           ctime the current unix timestamp.
+        wait_btw_sec : float, optional, default 5.0
+           Seconds between rows.
 
         See Also
         --------
@@ -4219,27 +4168,25 @@ class SmurfUtilMixin(SmurfBase):
         resume_hardware_logging : Resumes hardware logging thread.
         stop_hardware_logging : Stops hardware logging thread.
         """
-        # Just in case somewhere the enable got set to false,
-        # explicitly enable here
         if filename is None:
-            filename=os.path.join(
+            filename = os.path.join(
                 self.output_dir,
-                str(self.get_timestamp())+'_hwlog.dat')
+                str(self.get_timestamp()) + '_hwlog.dat')
         self.__hardware_log_file = os.path.join(filename)
         self.log('Starting hardware logging to file : ' +
                  f'{self.__hardware_log_file}',
                  self.LOG_USER)
-        self.__hardware_logging_stop_event=threading.Event()
-        self.__hardware_logging_pause_event=threading.Event()
-        self._hardware_logging_thread = threading.Thread(target=self._hardware_logger,
-            args=(
-                self.__hardware_logging_pause_event,
-                self.__hardware_logging_stop_event,wait_btw_sec))
+        self.__hardware_logging_stop_event = threading.Event()
+        self.__hardware_logging_pause_event = threading.Event()
+        self._hardware_logging_thread = threading.Thread(
+            target=self._hardware_logger,
+            args=(self.__hardware_logging_pause_event,
+                  self.__hardware_logging_stop_event, wait_btw_sec))
         self._hardware_logging_thread.daemon = True
         self._hardware_logging_thread.start()
 
     def stop_hardware_logging(self):
-        """Stops and cleans up hardware logging thread.
+        """Stop the hardware logging thread and wait for it to end.
 
         See Also
         --------
@@ -4247,136 +4194,129 @@ class SmurfUtilMixin(SmurfBase):
         """
         self.__hardware_logging_stop_event.set()
         self._hardware_logging_thread.join()
-        self._hardware_logging_thread=None
-        self.__hardware_log_file=None
+        self._hardware_logging_thread = None
+        self.__hardware_log_file = None
 
-    def _hardware_logger(self,pause_event,stop_event,wait_btw_sec=5):
-        """Hardware logging thread function.
+    def _hardware_logger(self, pause_event, stop_event, wait_btw_sec=5):
+        """The hardware logging thread's body.
 
         Args
         ----
         pause_event : :py:class:`threading.Event`
-           :py:class:`threading.Event` object for pausing the hardware
-           logging thread.
+           Set while rows are not to be written.
         stop_event : :py:class:`threading.Event`
-           :py:class:`threading.Event` object for stopping the
-           hardware logging thread.
-        wait_btw_sec : float, optional, default 5.0 Time to wait, in
-           seconds, between each poll of the hardware registers being
-           logged.
+           Set to end the thread.
+        wait_btw_sec : float, optional, default 5.0
+           Seconds between rows.
 
         See Also
         --------
-        pause_hardware_logging : Pauses hardware logging thread.
-        resume_hardware_logging : Resumes hardware logging thread.
         start_hardware_logging : Starts hardware logging thread.
-        stop_hardware_logging : Stops hardware logging thread.
         """
-        filename=self.get_hardware_log_file()
+        filename = self.get_hardware_log_file()
         import fcntl
-        #counter=0
         while not stop_event.wait(wait_btw_sec):
-            if not pause_event.isSet():
-                hdr,entry=self.get_hardware_log_entry()
-                # only write header once, if file doesn't exist yet if
-                # file *does* already exist, check to make sure header
-                # will be the same, otherwise the resulting data won't
-                # make sense if multiple carriers are logging to the same
-                # file.
-                if not os.path.exists(filename):
-                    with open(filename,'a') as logf:
-                        logf.write(hdr)
-                else:
-                    with open(filename) as logf:
-                        hdr2=logf.readline()
-                        if not hdr.rstrip().split() == hdr2.rstrip().split():
-                            self.log('Attempting to hardware log to an ' +
-                                'incompatible file.  Giving up without ' +
-                                'logging any data!', self.LOG_ERROR)
-                            return
-
-                with open(filename,'a') as logf:
-                    # file locking so multiple hardware loggers running in
-                    # multiple pysmurf sessions can write to the same
-                    # requested file if desired
-                    fcntl.flock(logf, fcntl.LOCK_EX)
-                    logf.write(entry)
-                    fcntl.flock(logf, fcntl.LOCK_UN)
-                #counter+=1
+            if pause_event.is_set():
+                continue
+            hdr, entry = self.get_hardware_log_entry()
+            # The header is written once, when the file is created. A file
+            # that exists already must carry the same header, or rows from
+            # two loggers with different columns would be read as one table.
+            if not os.path.exists(filename):
+                with open(filename, 'a') as logf:
+                    logf.write(hdr)
+            else:
+                with open(filename) as logf:
+                    hdr2 = logf.readline()
+                    if not hdr.rstrip().split() == hdr2.rstrip().split():
+                        self.log('Attempting to hardware log to an ' +
+                                 'incompatible file.  Giving up without ' +
+                                 'logging any data!', self.LOG_ERROR)
+                        return
+            with open(filename, 'a') as logf:
+                # Locked so loggers in several clients can share one file.
+                fcntl.flock(logf, fcntl.LOCK_EX)
+                logf.write(entry)
+                fcntl.flock(logf, fcntl.LOCK_UN)
 
     def get_hardware_log_entry(self):
-        """Returns hardware log file header and data.
+        """One row of the hardware log: a header line and a value line.
+
+        The columns, in order: ``ctime``; the FPGA's ``fpga_temp``,
+        ``fpgca_vccint``, ``fpgca_vccaux``, ``fpgca_vccbram``; the cryostat
+        card's ``cc_temp``; ``bay<b>_dac<d>_temp`` for both DACs of both
+        bays, ``nan`` for a bay the server did not enable, so a one-bay
+        system's columns line up with a two-bay system's; the crate's
+        IPMI readings through the ATCA
+        monitor, ``atca_temp_fpga``, ``atca_temp_rtm``, ``atca_temp_amc0``,
+        ``atca_temp_amc2``, ``atca_jct_temp_fpga``; and the carrier's
+        ``regulator_iout``, ``regulator_temp1``, ``regulator_temp2``. Each
+        column is padded to 20 characters. Scripts plot this file by column
+        number, so the order is kept.
+
+        Every value is read on its own: one that does not read -- the ATCA
+        monitor down, a register that did not answer -- is logged once and
+        written as ``nan``, and the row is still written.
 
         Returns
         -------
         hdr : str
-           Header for hardware log file.
+           The column names, newline-terminated.
         row : str
-           One row of data for hardware log file.  Measured values are
-           polled once each time function is called.
+           The values, newline-terminated. Both None offline.
 
         See Also
         --------
         start_hardware_logging : Starts hardware logging thread.
         """
-        d={}
-        d['ctime']=self.get_timestamp
-        d['fpga_temp']=self.get_fpga_temp
-        d['fpgca_vccint']=self.get_fpga_vccint
-        d['fpgca_vccaux']=self.get_fpga_vccaux
-        d['fpgca_vccbram']=self.get_fpga_vccbram
-        d['cc_temp']=self.get_cryo_card_temp
+        if self.offline:
+            self.log('OFFLINE: no hardware to log', self.LOG_INFO)
+            return None, None
+        d = {}
+        d['ctime'] = self.get_timestamp
+        d['fpga_temp'] = self.get_fpga_temp
+        d['fpgca_vccint'] = self.get_fpga_vccint
+        d['fpgca_vccaux'] = self.get_fpga_vccaux
+        d['fpgca_vccbram'] = self.get_fpga_vccbram
+        d['cc_temp'] = self.get_cryo_card_temp
 
-        # probably should check for which AMCs are in in a smarter way
-        bays=[]
-        bands=self.which_bands()
-        if 0 in bands:
-            bays.append(0)
-        if 4 in bands:
-            bays.append(1)
-
-        for bay in bays:
-            for dac in [0,1]:
-                d[f'bay{bay}_dac{dac}_temp']=(
-                    lambda:self.get_dac_temp(bay,dac))
+        # Both bays' columns are always written, so the columns after them
+        # keep their numbers whatever the server enabled; a bay it did not
+        # enable, or a bay list that did not read, is nan.
+        try:
+            enabled = set(self.which_bays())
+        except Exception as e:  # noqa: BLE001 -- a failed read is nan in the row, not a dead thread
+            self.log(f'Hardware log getter enabled bays failed: {e}',
+                     self.LOG_ERROR)
+            enabled = set()
+        for bay in [0, 1]:
+            for dac in [0, 1]:
+                d[f'bay{bay}_dac{dac}_temp'] = (
+                    lambda bay=bay, dac=dac: self.get_dac_temp(bay, dac) if bay in enabled else None)
 
         # atca monitor
-        d['atca_temp_fpga']=self.get_board_temp_fpga
-        d['atca_temp_rtm']=self.get_board_temp_rtm
-        d['atca_temp_amc0']=(
-            lambda:self.get_board_temp_amc(bay=0))
-        d['atca_temp_amc2']=(
-            lambda:self.get_board_temp_amc(bay=1))
-        d['atca_jct_temp_fpga']=self.get_junction_temp_fpga
+        d['atca_temp_fpga'] = self.get_board_temp_fpga
+        d['atca_temp_rtm'] = self.get_board_temp_rtm
+        d['atca_temp_amc0'] = (lambda: self.get_board_temp_amc(bay=0))
+        d['atca_temp_amc2'] = (lambda: self.get_board_temp_amc(bay=1))
+        d['atca_jct_temp_fpga'] = self.get_junction_temp_fpga
 
         # regulator
-        d['regulator_iout']=self.get_regulator_iout
-        d['regulator_temp1']=self.get_regulator_temp1
-        d['regulator_temp2']=self.get_regulator_temp2
+        d['regulator_iout'] = self.get_regulator_iout
+        d['regulator_temp1'] = self.get_regulator_temp1
+        d['regulator_temp2'] = self.get_regulator_temp2
 
-        columns=[]
-        names=[]
-        fmt=''
-        counter=0
-        for key, value in d.items():
-            # Isolate each getter so one misbehaving read (e.g. a wedged or
-            # disconnected atca_monitor) can neither stall nor kill the
-            # hardware logging thread.  Substitute NaN and keep logging.
+        columns = []
+        for key, getter in d.items():
             try:
-                col=str(value())
-            except Exception as e:
+                value = getter()
+            except Exception as e:  # noqa: BLE001 -- one failed reading is a nan in the row, not a dead thread
                 self.log(f'Hardware log getter {key} failed: {e}',
                          self.LOG_ERROR)
-                col=str(float('nan'))
-            columns.append(col)
-            names.append(key)
-            fmt+=('{0['+f'{counter}'+']:<20}')
-            counter+=1
-        fmt+='\n'
-
-        hdr=fmt.format(names)
-        row=fmt.format(columns)
-        return hdr,row
+                value = None
+            columns.append(str(float('nan')) if value is None else str(value))
+        fmt = ''.join('{0[' + str(i) + ']:<20}' for i in range(len(d))) + '\n'
+        return fmt.format(list(d)), fmt.format(columns)
 
     def play_tes_bipolar_waveform(self, bias_group, waveform, do_enable=False,
             continuous=True, **kwargs):
