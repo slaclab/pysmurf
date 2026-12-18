@@ -603,6 +603,56 @@ def check_status_reports_the_inventory_and_the_sensors_this_platform_has():
     assert str(s).startswith(f"{SESSION.endpoint}: "), str(s)
 
 
+def check_the_band_layout_agrees_with_the_firmwares_own_table():
+    """``band_layout()`` is the band's five registers and the firmware's channel-to-subband table, and its arithmetic agrees with that table.
+
+    The record derives the subband centres from the sampling rate and the
+    subband count, for the explanation and the float precision; the firmware's
+    table, published rounded to 0.1 MHz, says which
+    centre each channel processes. The two must agree to that rounding on
+    every platform: each table entry equals its channel's derived centre once
+    rounded the firmware's way, and a channel's offset round-trips to its own
+    subband. A firmware that changed its channeliser or its rounding fails here
+    and at ``band_layout()``'s own read.
+    Nothing here retypes a number from the module: the fields are compared
+    with the registers, and the processed set is checked for its rule --
+    nearest the centre, the one below at a tie -- not its count.
+    """
+    lay = cryodaq.band_layout(SESSION, BAND)
+    assert lay.band == BAND, lay
+    for field in ('center_mhz', 'digitizer_rate_mhz', 'channel_bandwidth_mhz', 'n_subbands', 'n_channels'):
+        assert getattr(lay, field) == SESSION.get(f'band[{BAND}].{field}'), (field, getattr(lay, field))
+    table = [float(x) for x in SESSION.get(f'band[{BAND}].tone.frequency_offset')]
+    assert len(table) == lay.n_channels == len(lay.channel_subbands), len(table)
+    assert len(set(table)) == lay.n_subbands, f'{len(set(table))} distinct subband offsets for {lay.n_subbands} subbands'
+    centers = lay.subband_centers
+    assert all(b > a for a, b in zip(centers, centers[1:])), 'the centres are not ascending'
+    flat = [ch for chans in lay.subband_channels for ch in chans]
+    assert sorted(flat) == list(range(lay.n_channels)), 'the subbands do not partition the channels'
+    for ch in range(lay.n_channels):
+        sb = lay.channel_subbands[ch]
+        assert ch in lay.subband_channels[sb], (ch, sb)
+        assert round(centers[sb], 1) == round(table[ch], 1) and lay.channel_offsets[ch] == centers[sb], \
+            f'channel {ch}: the record puts it in subband {sb} at {centers[sb]:.4f}, the firmware says {table[ch]}'
+        nearest, offset = lay.subband_for(table[ch])
+        assert nearest == sb and abs(offset) <= 0.05 + 1e-9, (ch, sb, nearest, offset)
+    # the whole derivation against the whole table: same centres, same order, same number
+    assert tuple(round(c, 1) for c in centers) == tuple(sorted(set(table))), 'the derived centres are not the table'
+    processed = set(lay.processed_channels)
+    assert len(processed) == lay.n_processed < lay.n_channels, (len(processed), lay.n_processed)
+    farthest_in = max(abs(table[ch]) for ch in processed)
+    for ch in set(range(lay.n_channels)) - processed:
+        assert abs(table[ch]) >= farthest_in, f'channel {ch} at {table[ch]} is left out while a farther one is processed'
+        if abs(table[ch]) == farthest_in:
+            assert table[ch] > 0, f'at a tie the channel below the centre is processed, not {ch} at {table[ch]}'
+    assert str(lay).startswith(f'band {BAND}: '), str(lay)
+    # the tone frequencies are the layout plus the tone register, one per channel
+    tones = cryodaq.tone_frequencies(SESSION, lay)
+    register = SESSION.get(f'band[{BAND}].tone.frequency')
+    assert len(tones) == lay.n_channels == len(register), (len(tones), len(register))
+    assert all(abs(t - (lay.center_mhz + o + float(r))) < 1e-9 for t, o, r in zip(tones, lay.channel_offsets, register))
+
+
 def check_a_recorded_configuration_is_read_back_from_the_server():
     """record_config() writes the ApplicationConfig nodes the real server attaches; resolved_config() reads them.
 

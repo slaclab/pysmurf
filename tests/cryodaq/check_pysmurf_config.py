@@ -892,9 +892,18 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
                'set_amp_defaults', 'set_amp_gate_voltage', 'check_jesd', 'get_fpga_status',
                'get_amplifier_biases', 'get_amp_gate_voltage', 'get_amp_drain_voltage',
                'get_amp_drain_enable', 'get_amp_drain_current', 'get_amp_drain_current_dict',
-               'get_fru_info'}
+               'get_fru_info',
+               # the band layout: read once per band by band_layout(), and the tone register by channel_to_freq
+               'band_layout', 'channel_to_freq'}
     assert forwarders == covered | online_only, \
         f'forwarders this check does not know: {sorted(forwarders ^ (covered | online_only))}'
+    # The other geometry methods reach the toolkit through band_layout() and its cache, not with the
+    # session themselves; they are exercised below all the same, offline and on.
+    via_layout = {'freq_to_subband', 'get_channel_order', 'get_processed_channels', 'get_subband_from_channel',
+                  'get_subband_centers', 'get_channels_in_subband', 'get_closest_subband',
+                  'get_number_processed_channels'}
+    assert not via_layout & forwarders, sorted(via_layout & forwarders)
+    assert all(callable(getattr(SmurfControl, name)) for name in via_layout)
 
     reached = []
     jesd = types.SimpleNamespace(links={0: types.SimpleNamespace(tx_ok=True, rx_ok=False)}, verdict='Locked')
@@ -904,6 +913,18 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
                                                'rtm': None, 'errors': {'rtm': 'no answer'}},
                                     sensors={'carrier.fpga.temperature': 41.5, 'carrier.fpga.vcc_int': None})
     state = types.SimpleNamespace(readout=readout, cryocard_temperature=22.0, amplifiers={'hemt': bias})
+    # A real layout record, small enough to work by hand (tests/client/test_band_layout.py works
+    # the same shape): 16 subbands 2 MHz wide centred at -7..8, channel ch processing the subband at
+    # its 4-bit reversed index. The stand-in replaces the read, so the forwarders' arithmetic runs
+    # for real; the tone register is 0.25 MHz up on channel 4 and zero elsewhere.
+    reversed4 = [int(f'{k:04b}'[::-1], 2) for k in range(16)]
+    layout = cryodaq.BandLayout(band=0, center_mhz=5000.0, digitizer_rate_mhz=16.0, channel_bandwidth_mhz=0.5,
+                                n_subbands=16, n_channels=16, channel_subbands=tuple(reversed4))
+    tones = [0.25 if ch == 4 else 0.0 for ch in range(16)]
+
+    def tone_frequencies(sess, lay):
+        reached.append(('tone_frequencies', sess))
+        return tuple(lay.center_mhz + o + t for o, t in zip(lay.channel_offsets, tones))
     stand_ins = {
         (cryodaq.tracking, 'set_flux_ramp'): lambda sess, *a, **k: reached.append(('set_flux_ramp', sess)),
         (cryodaq.tracking, 'set_trigger_source'): lambda sess: reached.append(('set_trigger_source', sess)) or 1,
@@ -912,6 +933,8 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         (cryodaq.timing, 'select'): lambda sess, mode: reached.append(('select', sess)),
         (cryodaq, 'ready'): lambda sess, **k: reached.append(('ready', sess)) or readiness,
         (cryodaq, 'status'): lambda sess: reached.append(('status', sess)) or readout,
+        (cryodaq, 'band_layout'): lambda sess, band: reached.append(('band_layout', sess)) or layout,
+        (cryodaq, 'tone_frequencies'): lambda sess, lay: tone_frequencies(sess, lay),
         (pysmurf, 'status'): lambda sess, resolved, card=None: reached.append(('pysmurf.status', sess)) or state,
         (pysmurf.amplifiers, 'biases'): lambda sess, resolved, card=None: reached.append(('biases', sess)) or {'hemt': bias},
         (pysmurf.amplifiers, 'gate_voltage'): lambda sess, resolved, amp: reached.append(('gate_voltage', sess)) or -0.5,
@@ -948,6 +971,10 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         S.which_bays = lambda: [0]
         S._atca_caget = lambda name, **k: None
         S.slot_number = 2
+        # The layout forwarders: the first configured band, the per-band cache, which tones are on.
+        S._bands = [0]
+        S._band_layouts = {}
+        S.which_on = lambda band: [0, 5]
         return S
 
     def run(S):
@@ -963,9 +990,14 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
                    S.get_amp_drain_current('hemt'), S.get_amp_drain_current_dict())
         fru = (S.get_fru_info('carrier'), S.get_fru_info('amc', bay=0), S.get_fru_info('rtm'), S.get_fru_info('amc'))
         entry = S.get_hardware_log_entry()
+        geometry = (S.freq_to_subband(0, 5000.75), S.channel_to_freq(0, 4), S.channel_to_freq(0),
+                    S.get_channel_order(), S.get_processed_channels(), S.get_subband_from_channel(0, 4),
+                    S.get_subband_centers(0), S.get_channels_in_subband(0, 7), S.get_closest_subband(0.75, 0),
+                    S.get_number_processed_channels(0))
         if S.offline:
             assert jesd == (None, None, None) and fpga is None, (jesd, fpga)
             assert amps is None and singles == (None,) * 5 and fru == (None,) * 4 and entry == (None, None)
+            assert geometry == ((None, None), None, None, None, None, None, (None, None), None, None, None), geometry
         else:
             assert jesd == (True, False, 'Locked'), jesd
             assert fpga['jesd_tx_ok'] == {0: True} and fpga['jesd_rx_ok'] == {0: False}, fpga
@@ -987,6 +1019,23 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
             header2, row2 = S.get_hardware_log_entry()
             assert header2 == header, header2
             assert row2.split()[6:10] == ['nan'] * 4 and row2.split()[10:] == row.split()[10:], row2
+            # The legacy shapes over the stand-in layout: a (subband, offset) pair -- +0.75 MHz is nearest
+            # subband 8 at +1; channel 4 (reversed 0010 = subband 2, at -5 MHz) with its tone 0.25 up;
+            # the enabled channels 0 (subband 0, -7) and 5 (reversed 1010 = 10, +3); the channel order
+            # (its own inverse); 13 of 16 processed, leaving out +8, -7 and +7 (channels 15, 0, 7);
+            # a (subbands, centres) pair; the channel in subband 7 (reversed 1110 = 14).
+            assert geometry[0] == (8, -0.25) and geometry[1] == 4995.25, geometry[:2]
+            assert list(geometry[2]) == [4993.0, 5003.0], geometry[2]
+            assert list(geometry[3]) == reversed4, geometry[3]
+            assert list(geometry[4]) == [ch for ch in range(16) if ch not in (0, 7, 15)], geometry[4]
+            assert geometry[5] == 2, geometry[5]
+            assert geometry[6][0] == list(range(16)) and list(geometry[6][1]) == [float(c) for c in range(-7, 9)]
+            assert list(geometry[7]) == [14] and geometry[8] == 8 and geometry[9] == 13, geometry[7:]
+            # the layout was read once and kept; writing the band centre drops it
+            assert S._band_layouts == {0: layout}, S._band_layouts
+            S._set_by_name = lambda name, val, **k: None
+            S.set_band_center_mhz(0, 4250.0)
+            assert S._band_layouts == {}, S._band_layouts
         return S.get_timing_mode()
 
     for (mod, name), fn in stand_ins.items():
@@ -996,11 +1045,13 @@ def check_an_offline_client_s_forwarders_reach_no_toolkit():
         assert reached == [], f'an offline client reached the toolkit: {reached}'
         S = client(False)
         assert run(S) == 'fiber'
-        assert [name for name, _ in reached] == ['detectors_off', 'gate_defaults', 'set_gate_voltage', 'trigger_source',
-                                                 'set_flux_ramp', 'select', 'set_trigger_source', 'ready', 'ready',
-                                                 'biases', 'gate_voltage', 'drain_voltage', 'drain_enabled',
-                                                 'drain_current_ma', 'biases', 'status', 'status', 'status',
-                                                 'mode', 'trigger_source'], reached
+        expected = ['detectors_off', 'gate_defaults', 'set_gate_voltage', 'trigger_source',
+                    'set_flux_ramp', 'select', 'set_trigger_source', 'ready', 'ready',
+                    'biases', 'gate_voltage', 'drain_voltage', 'drain_enabled',
+                    'drain_current_ma', 'biases', 'status', 'status', 'status']
+        # one layout read for the band, then the tone register twice (channel_to_freq, both shapes)
+        expected += ['band_layout', 'tone_frequencies', 'tone_frequencies'] + ['mode', 'trigger_source']
+        assert [name for name, _ in reached] == expected, reached
         assert all(sess is S._session for _, sess in reached), 'a forwarder passed something other than the session'
     finally:
         for (mod, name), fn in saved.items():

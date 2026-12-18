@@ -2448,40 +2448,64 @@ class SmurfUtilMixin(SmurfBase):
             return None
         return list(self._session.indices('band'))
 
-    def freq_to_subband(self, band, freq):
-        """
-        Look up subband number of a channel frequency, and its subband
-        frequency offset.
+    def band_layout(self, band):
+        """The band's layout (:class:`cryodaq.BandLayout`), read once and kept.
+
+        The layout is geometry the firmware fixes, read on the first call
+        for a band and reused after; writing the band centre with
+        :func:`set_band_center_mhz` drops it, so the next call reads again.
 
         Args
         ----
-        band : float
-            The band to place the resonator.
-        freq : float
-            Frequency in MHz.
+        band : int
+            Which band.
 
         Returns
         -------
-        subband_no : int
-            Subband (0..n_subbands-1) of the frequency within the band.
-        offset : float
-            Offset from subband center.
-
+        cryodaq.BandLayout or None
+            The band's layout; None offline.
         """
-        subbands, subband_centers = self.get_subband_centers(band,
-            as_offset=False)
+        if self.offline:
+            self.log('OFFLINE: no band layout to read', self.LOG_INFO)
+            return None
+        band = int(band)
+        layout = self._band_layouts.get(band)
+        if layout is None:
+            layout = self._band_layouts[band] = cryodaq.band_layout(self._session, band)
+        return layout
 
-        df = np.abs(freq - subband_centers)
-        idx = np.ravel(np.where(df == np.min(df)))[0]
+    def freq_to_subband(self, band, freq):
+        """The subband nearest a frequency, and the frequency's offset from its centre.
 
-        subband_no = subbands[idx]
-        offset = freq - subband_centers[idx]
+        Forwards to :meth:`cryodaq.BandLayout.subband_for` on the band's
+        layout (:func:`band_layout`), as an offset from the band centre.
 
-        return subband_no, offset
+        Args
+        ----
+        band : int
+            Which band.
+        freq : float
+            Frequency in MHz, absolute.
 
-    def channel_to_freq(self, band, channel=None, yml=None):
+        Returns
+        -------
+        subband_no : int or None
+            Subband (0..n_subbands-1) of the frequency within the band; None
+            offline.
+        offset : float or None
+            Offset from the subband centre in MHz; None offline.
         """
-        Gives the frequency of the channel.
+        layout = self.band_layout(band)
+        if layout is None:
+            return None, None
+        return layout.subband_for(freq - layout.center_mhz)
+
+    def channel_to_freq(self, band, channel=None):
+        """The frequency of a channel's tone.
+
+        The band's layout (:func:`band_layout`) places each channel's
+        subband; the tone's offset within it is the band's tone frequency
+        register, which :func:`cryodaq.tone_frequencies` reads and adds.
 
         Args
         ----
@@ -2492,94 +2516,70 @@ class SmurfUtilMixin(SmurfBase):
 
         Returns
         -------
-        freq : float
+        freq : float or array or None
             The channel frequency in MHz or an array of values if
             channel is None. In the array format, the freq list is
-            aligned with self.which_on(band).
+            aligned with self.which_on(band). None offline.
         """
         if band is None and channel is None:
             return None
-
-        band_center_mhz = self.get_band_center_mhz(band)
-        subband_offset = self.get_tone_frequency_offset_mhz(band)
-        channel_offset = self.get_center_frequency_array(band)
-        channel_freqs = band_center_mhz + subband_offset + channel_offset
-
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        channel_freqs = np.array(cryodaq.tone_frequencies(self._session, layout))
         if channel is None:
             return channel_freqs[self.which_on(band)]
-        else:
-            return channel_freqs[channel]
+        return channel_freqs[channel]
 
-    def get_channel_order(self, band=None, channel_orderfile=None):
-        """ produces order of channels from a user-supplied input file
+    def get_channel_order(self, band=None):
+        """The channels in subband order (:attr:`cryodaq.BandLayout.subband_channels`, flattened).
 
         Args
         ----
         band : int or None, optional, default None
             Which band.  If None, assumes all bands have the same
-            number of channels, and pulls the number of channels from
-            the first band in the list of bands specified in the
-            experiment.cfg.
-        channelorderfile : str or None, optional, default None
-            Path to a file that contains one channel per line.
+            layout, and reads the first band in the list of bands
+            specified in the experiment.cfg.
 
         Returns
         -------
-        channel_order : int array
-            An array of channel orders.
+        channel_order : int array or None
+            The channels, those processing subband 0 first; None offline.
         """
-
         if band is None:
-            # assume all bands have the same channel order, and pull
-            # the channel frequency ordering from the first band in
-            # the list of bands specified in experiment.cfg.
-            bands = self._bands
-            band = bands[0]
+            band = self._default_band()
+            if band is None:
+                return None
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        return np.array([ch for chans in layout.subband_channels for ch in chans], dtype=int)
 
-        tone_freq_offset = self.get_tone_frequency_offset_mhz(band)
-        freqs = np.sort(np.unique(tone_freq_offset))
+    def get_processed_channels(self):
+        """The channels the DSP processes (:attr:`cryodaq.BandLayout.processed_channels`).
 
-        n_subbands = self.get_number_sub_bands(band)
-        n_channels = self.get_number_channels(band)
-
-        n_chanpersubband = int(n_channels / n_subbands)
-
-        channel_order = np.zeros(len(tone_freq_offset), dtype=int)
-        for i, f in enumerate(freqs):
-            channel_order[n_chanpersubband*i:n_chanpersubband*(i+1)] = \
-                np.ravel(np.where(tone_freq_offset == f))
-
-        return channel_order
-
-    def get_processed_channels(self, channel_orderfile=None):
-        """
         take_debug_data, which is called by many functions including
-        tracking_setup only returns data for the processed
-        channels. Therefore every channel is not returned.
+        tracking_setup, only returns data for the processed channels.
+        The firmware processes the channels nearest the band centre;
+        at equal distance the channel below the centre is processed and
+        the one above is not. Read from the first band in the list of
+        bands specified in the experiment.cfg.
 
-        The firmware processes the channels nearest to DC within its
-        DSP bandwidth. When two channels are equidistant from DC
-        (at the bandwidth boundary), the firmware includes the negative
-        frequency and excludes the positive (asymmetric: lower bound
-        inclusive, upper bound exclusive).
-
-        Args
-        ----
-        channelorderfile : str or None, optional, default None
-            Path to a file that contains one channel per line.
+        Returns
+        -------
+        int array or None
+            The processed channels, ascending; None offline.
         """
-        band = self._bands[0]
-        n_proc = self.get_number_processed_channels(band)
-        tone_freq_offset = self.get_tone_frequency_offset_mhz(band)
-        # Select the n_proc channels nearest to DC. Tie-break:
-        # firmware uses -Fdsp/2 <= freq < Fdsp/2, so at equal |freq|
-        # the negative frequency is included and positive excluded.
-        sort_key = np.abs(tone_freq_offset) + (tone_freq_offset > 0) * 1e-10
-        return np.sort(np.argsort(sort_key)[:n_proc])
+        band = self._default_band()
+        if band is None:
+            return None
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        return np.array(layout.processed_channels, dtype=int)
 
-    def get_subband_from_channel(self, band, channel, channelorderfile=None,
-            yml=None):
-        """Returns subband number given a channel number
+    def get_subband_from_channel(self, band, channel):
+        """The subband a channel processes (:attr:`cryodaq.BandLayout.channel_subbands`).
 
         Args
         ----
@@ -2587,39 +2587,21 @@ class SmurfUtilMixin(SmurfBase):
             Which band we're working in.
         channel : int
             Ranges 0..(n_channels-1), cryo channel number.
-        channelorderfile : str or None, optional, default None
-            Path to file containing order of channels.
 
         Returns
         -------
-        subband : int
-            The subband the channel lives in.
+        subband : int or None
+            The subband the channel lives in; None offline.
         """
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        if not 0 <= channel < layout.n_channels:
+            raise ValueError(f'band {band} has channels 0..{layout.n_channels - 1}, not {channel}')
+        return layout.channel_subbands[channel]
 
-        n_subbands = self.get_number_sub_bands(band, yml=yml)
-        n_channels = self.get_number_channels(band, yml=yml)
-
-        n_chanpersubband = n_channels / n_subbands
-
-        if channel > n_channels:
-            raise ValueError('channel number exceeds number of channels')
-
-        if channel < 0:
-            raise ValueError('channel number is less than zero!')
-
-        chanOrder = self.get_channel_order(band,channelorderfile)
-        idx = np.where(chanOrder == channel)[0]
-
-        if len(idx) != 1:
-            raise ValueError(f"Did not find exactly one channel index. Found {idx}.")
-        idx = idx[0]
-
-        subband = idx // n_chanpersubband
-
-        return int(subband)
-
-    def get_subband_centers(self, band, as_offset=True, yml=None):
-        """ returns frequency in MHz of subband centers
+    def get_subband_centers(self, band, as_offset=True):
+        """The subbands and their centre frequencies in MHz (:attr:`cryodaq.BandLayout.subband_centers`).
 
         Args
         ----
@@ -2627,57 +2609,41 @@ class SmurfUtilMixin(SmurfBase):
             Which band.
         as_offset : bool, optional, default True
             Whether to return as offset from band center.
+
+        Returns
+        -------
+        subbands : list of int or None
+            The subband numbers, 0..n_subbands-1; None offline.
+        subband_centers : float array or None
+            Their centres in MHz; None offline.
         """
+        layout = self.band_layout(band)
+        if layout is None:
+            return None, None
+        centers = np.array(layout.subband_centers)
+        return list(range(layout.n_subbands)), centers if as_offset else centers + layout.center_mhz
 
-        digitizer_frequency_mhz = self.get_digitizer_frequency_mhz(band,
-            yml=yml)
-        n_subbands = self.get_number_sub_bands(band, yml=yml)
-
-        subband_width_MHz = 2 * digitizer_frequency_mhz / n_subbands
-
-        subbands = list(range(n_subbands))
-        subband_centers = (np.arange(1, n_subbands + 1) - n_subbands/2) * \
-            subband_width_MHz/2
-
-        if not as_offset:
-            subband_centers += self.get_band_center_mhz(band, yml=yml)
-
-        return subbands, subband_centers
-
-    def get_channels_in_subband(self, band, subband, channelorderfile=None):
-        """
-        Returns channels in subband
+    def get_channels_in_subband(self, band, subband):
+        """The channels that process a subband (:attr:`cryodaq.BandLayout.subband_channels`).
 
         Args
         ----
         band : int
             Which band.
         subband : int
-            Subband number, ranges from 0..127.
-        channelorderfile : str or None, optional, default None
-            Path to file specifying channel order.
+            Subband number, 0..n_subbands-1.
 
         Returns
         -------
-        subband_chans : int array
-            The channels in the subband.
+        subband_chans : int array or None
+            The channels in the subband; None offline.
         """
-
-        n_subbands = self.get_number_sub_bands(band)
-        n_channels = self.get_number_channels(band)
-        n_chanpersubband = int(n_channels / n_subbands)
-
-        if subband > n_subbands:
-            raise ValueError("subband requested exceeds number of subbands")
-
-        if subband < 0:
-            raise ValueError("requested subband less than zero")
-
-        chanOrder = self.get_channel_order(band,channelorderfile)
-        subband_chans = chanOrder[subband * n_chanpersubband : subband *
-            n_chanpersubband + n_chanpersubband]
-
-        return subband_chans
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        if not 0 <= subband < layout.n_subbands:
+            raise ValueError(f'band {band} has subbands 0..{layout.n_subbands - 1}, not {subband}')
+        return np.array(layout.subband_channels[subband], dtype=int)
 
     def iq_to_phase(self, i, q):
         """Converts I/Q data to unwrapped phase.

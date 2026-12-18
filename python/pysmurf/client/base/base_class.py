@@ -165,6 +165,8 @@ class SmurfBase:
         self.offline = offline
         if self.offline is True:
             self.log('Offline mode')
+        # One BandLayout per band, read on first use (see band_layout()).
+        self._band_layouts = {}
 
         if offline:
             self.log('Offline mode, skipping CryoCard initialization')
