@@ -1533,7 +1533,7 @@ class SmurfTuneMixin(SmurfBase):
 
     @set_action()
     def get_closest_subband(self, f, band, as_offset=True):
-        """The subband whose centre is nearest a frequency (:meth:`cryodaq.BandLayout.subband_of`).
+        """The subband whose centre is nearest a frequency (:meth:`cryodaq.BandLayout.subband_for`).
 
         Args
         ----
