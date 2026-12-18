@@ -1533,8 +1533,7 @@ class SmurfTuneMixin(SmurfBase):
 
     @set_action()
     def get_closest_subband(self, f, band, as_offset=True):
-        """
-        Gives the closest subband number for a given input frequency.
+        """The subband whose centre is nearest a frequency (:meth:`cryodaq.BandLayout.subband_of`).
 
         Args
         ----
@@ -1543,23 +1542,21 @@ class SmurfTuneMixin(SmurfBase):
         band : int
             The band to identify.
         as_offset : bool, optional, default True
-            Whether to return subband centers as an offset from the band
-            center (passed through to ``get_subband_centers``).
+            Whether ``f`` is an offset from the band centre (the default)
+            or absolute.
 
         Returns
         -------
-        subband : int
-            The subband that contains the frequency.
+        subband : int or None
+            The subband that contains the frequency; None offline.
         """
-        # get subband centers:
-        subbands, centers = self.get_subband_centers(band, as_offset=as_offset)
-        if self.check_freq_scale(f, centers[0]):
-            pass
-        else:
-            raise ValueError(f'{f} and {centers[0]}')
-
-        idx = np.argmin([abs(x - f) for x in centers])
-        return idx
+        layout = self.band_layout(band)
+        if layout is None:
+            return None
+        first = layout.subband_centers[0] + (0.0 if as_offset else layout.center_mhz)
+        if not self.check_freq_scale(f, first):
+            raise ValueError(f'{f} and {first}')
+        return layout.subband_for(f if as_offset else f - layout.center_mhz)[0]
 
     @set_action()
     def check_freq_scale(self, f1, f2):

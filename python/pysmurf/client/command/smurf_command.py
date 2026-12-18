@@ -708,27 +708,27 @@ class SmurfCommandMixin(SmurfBase):
 
         return self._get_by_name(f'band[{band}].n_channels', **kwargs)
 
-    def get_number_processed_channels(self, band=None, **kwargs):
-        """
-        Returns the number of processed channels in a band.
+    def get_number_processed_channels(self, band=None):
+        """How many channels the DSP processes (:attr:`cryodaq.BandLayout.n_processed`).
 
         Args
         ----
         band : int or None, optional, default None
             Which band.  If None, assumes all bands have the same
-            number of channels, and pulls the number of channels from
-            the first band in the list of bands specified in the
-            experiment.cfg.
+            layout, and reads the first band in the list of bands
+            specified in the experiment.cfg (:func:`_default_band`).
 
         Returns
         -------
-        n_processed_channels : int
-            The number of processed channels in the band.
+        n_processed_channels : int or None
+            The number of processed channels in the band; None offline.
         """
-        n_channels=self.get_number_channels(band)
-
-        n_processed_channels=int(0.8125*n_channels)
-        return n_processed_channels
+        if band is None:
+            band = self._default_band()
+            if band is None:
+                return None
+        layout = self.band_layout(band)
+        return None if layout is None else layout.n_processed
 
     def set_defaults_pv(self, max_timeout_sec=300.0, **kwargs):
         r"""Runs the server's configuration procedure.
@@ -4459,6 +4459,8 @@ class SmurfCommandMixin(SmurfBase):
         :func:`get_tone_frequency_offset_mhz` : Gets subband offsets.
         """
         self._set_by_name(f'band[{band}].center_mhz', val, **kwargs)
+        # The layout read from this band carried the old centre.
+        self._band_layouts.pop(int(band), None)
 
     def get_band_center_mhz(self, band, **kwargs):
         r"""Gets the band center frequency in MHz.

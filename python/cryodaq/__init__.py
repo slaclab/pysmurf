@@ -45,6 +45,7 @@
 
 from cryodaq import config, platform, timing, tracking
 from cryodaq._errors import ConfigError, ConnectError, CryodaqError, SetupError, UnresolvedName
+from cryodaq._band_layout import BandLayout, band_layout, tone_frequencies
 from cryodaq._session import (LOG_ERROR, LOG_INFO, LOG_USER, NullPublisher,
                               Paths, Session, ValidationReport, connect,
                               endpoint_of)
@@ -60,6 +61,8 @@ __all__ = [
     'endpoint_of',
     # setting a system up
     'setup', 'configure_server', 'CONFIGURE_TIMEOUT_S', 'tracking', 'timing',
+    # where things sit in a band
+    'band_layout', 'tone_frequencies', 'BandLayout',
     # is it up
     'ready', 'Readiness',
     # what is in the crate

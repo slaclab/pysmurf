@@ -94,6 +94,21 @@ from every client.
     :members: status, Status, sensor_names
     :undoc-members:
 
+Where things sit in a band
+--------------------------
+
+``band_layout`` reads one band's geometry into a record of the mapping
+frequency -> subband -> channel: the band's centre and sampling rate, its
+subband and channel counts, and the firmware's own table of which subband
+each channel processes. The record speaks in offsets from the band centre,
+holds the mapping as tuples indexed by subband and by channel, and has one
+method, the subband a frequency falls in. Where each tone sits now is tuning
+state, not geometry: ``tone_frequencies`` reads it and adds it to the layout.
+
+.. automodule:: cryodaq._band_layout
+    :members: band_layout, tone_frequencies, BandLayout, PROCESSED_PER_SIXTEEN
+    :undoc-members:
+
 tracking
 --------
 
