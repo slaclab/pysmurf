@@ -215,6 +215,21 @@ def test_the_smurf_channel_table_indexes_the_ffts_order_and_round_trips():
         assert nearest == sb and abs(offset) < 0.05                   # the table is rounded to 0.1 MHz
 
 
+def test_a_typed_midpoint_in_the_smurf_band_goes_to_the_lower_subband():
+    lay = smurf()
+    centers = lay.subband_centers
+    # 4253.0 MHz in band 0 is 3.0 MHz from the centre, half-way between subbands 257 (2.4) and 258 (3.6):
+    # the offset is exact but the centres are not (2 * 1.2 is not 3.6 in binary), and the tie must still
+    # go to the lower subband, as it did when the comparison was made against absolute frequencies
+    assert lay.subband_for(4253.0 - 4250.0)[0] == 257
+    # every midpoint, written as the one-decimal number a person would type
+    for k in range(511):
+        midpoint = round((centers[k] + centers[k + 1]) / 2, 1)
+        subband, offset = lay.subband_for(midpoint)
+        assert subband == k, (midpoint, subband)
+        assert offset == pytest.approx(0.6)
+
+
 def test_the_smurf_band_processes_416_channels_over_the_middle_500_mhz():
     lay = smurf()
     assert lay.n_processed == 416

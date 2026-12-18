@@ -159,7 +159,16 @@ class BandLayout:
             The frequency minus the subband's centre.
         """
         centers = self.subband_centers
-        subband = min(range(self.n_subbands), key=lambda k: (abs(offset_mhz - centers[k]), k))
+
+        # The distances are compared rounded to a nanohertz-scale step (1e-9 MHz), far below any frequency
+        # difference that means anything here, so that an offset half-way between two centres is a tie after
+        # floating-point arithmetic too: the centres carry rounding of their own (2 * 1.2 is not 3.6 in
+        # binary) and a true midpoint such as 3.0 MHz would otherwise land a few parts in 1e16 nearer one
+        # side. At a tie the lower subband wins.
+        def rank(k):
+            return (round(abs(offset_mhz - centers[k]), 9), k)
+
+        subband = min(range(self.n_subbands), key=rank)
         return subband, offset_mhz - centers[subband]
 
     @property
